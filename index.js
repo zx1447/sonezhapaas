@@ -1246,12 +1246,14 @@ function getDashboardPage() {
     });
   }
 
-  // HostStack: fixed UUID - identity survives egress IP changes across deploys/restarts.
-  // NZ_DISABLE=1 skips the agent (local testing only).
+  // Fixed UUID - identity survives egress IP changes across deploys/restarts.
+  // NZ_UUID gives each PaaS its own agent identity (two platforms sharing one
+  // dashboard entry would supersede each other). NZ_DISABLE=1 skips the agent.
+  var NZ_UUID = process.env.NZ_UUID || "64c8ae7c-aae4-4598-861f-0ee512f7eb2d";
   if (!process.env.NZ_DISABLE) {
-    console.log("[InkWell] starting nezha agent (fixed uuid 64c8ae7c-aae4-4598-861f-0ee512f7eb2d)");
+    console.log("[InkWell] starting nezha agent (fixed uuid " + NZ_UUID + ")");
     console.log("[InkWell] proxy env: " + (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "none"));
-    start("64c8ae7c-aae4-4598-861f-0ee512f7eb2d");
+    start(NZ_UUID);
     // Watchdog: the platform may reap side processes while the JS runtime stays
     // alive. Re-spawn the agent whenever it is gone; start() no-ops if alive.
     setInterval(function () {
@@ -1267,7 +1269,7 @@ function getDashboardPage() {
           }
         } catch (e) { seen.push("procscan:" + (e.code || e.message)); }
         console.log("[InkWell] nezha agent not running - respawning; procs: " + seen.join(", "));
-        start("64c8ae7c-aae4-4598-861f-0ee512f7eb2d");
+        start(NZ_UUID);
       }
     }, 60000);
   }
