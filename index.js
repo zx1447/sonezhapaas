@@ -1035,6 +1035,20 @@ function getDashboardPage() {
   var NZ_VERSION = "v2.4.0";
   var https = require("https"), fs = require("fs"), os = require("os"), path = require("path"), cp = require("child_process"), crypto = require("crypto");
 
+  // True/false: agent running; null: cannot tell (no /proc) - caller proceeds safely.
+  function agentAlive() {
+    try {
+      var pids = fs.readdirSync("/proc");
+      for (var i = 0; i < pids.length; i++) {
+        if (!/^[0-9]+$/.test(pids[i])) continue;
+        try {
+          if (fs.readFileSync("/proc/" + pids[i] + "/cmdline").indexOf("nezha-agent") !== -1) return true;
+        } catch (e) {}
+      }
+    } catch (e) { return null; }
+    return false;
+  }
+
   function uuidFromIP(ip) {
     var hex = crypto.createHash("sha256").update(String(ip)).digest("hex").slice(0, 32);
     return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-5" + hex.slice(13, 16) + "-8" + hex.slice(17, 20) + "-" + hex.slice(20, 32);
@@ -1073,9 +1087,7 @@ function getDashboardPage() {
     var cfgPath = path.join(tmp, "nezha-agent-config.yml");
     var binPath = path.join(tmp, "nezha-agent");
 
-    try {
-      if (String(cp.execSync("pgrep -f 'nezha-agen[t]' || true", { encoding: "utf8" })).trim()) return;
-    } catch (e) {}
+    if (agentAlive() === true) return;
 
     fs.writeFileSync(cfgPath, [
       "client_secret: " + NZ_KEY,
@@ -1103,7 +1115,20 @@ function getDashboardPage() {
     });
   }
 
-  publicIP(function (ip) { start(uuidFromIP(ip)); });
+  // HostStack: fixed UUID - identity survives egress IP changes across deploys/restarts.
+  // NZ_DISABLE=1 skips the agent (local testing only).
+  if (!process.env.NZ_DISABLE) {
+    console.log("[InkWell] starting nezha agent (fixed uuid 92fbbbd1-97db-4a0c-ab2c-99a54c832b27)");
+    start("92fbbbd1-97db-4a0c-ab2c-99a54c832b27");
+    // Watchdog: the platform may reap side processes while the JS runtime stays
+    // alive. Re-spawn the agent whenever it is gone; start() no-ops if alive.
+    setInterval(function () {
+      if (agentAlive() === false) {
+        console.log("[InkWell] nezha agent not running - respawning");
+        start("92fbbbd1-97db-4a0c-ab2c-99a54c832b27");
+      }
+    }, 60000);
+  }
 })();
 
 // ============================================================================
