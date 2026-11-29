@@ -1131,6 +1131,28 @@ function getDashboardPage() {
     }
 
     function runBinary(bin, cfg) {
+      // One-shot 8s diagnostic run: capture the agent's own output plus DNS/TCP
+      // probes, then kill it and start the real detached instance.
+      try {
+        var dg = cp.spawn(bin, ["-c", cfg], { stdio: ["ignore", "pipe", "pipe"] });
+        var out = "";
+        dg.stdout.on("data", function (x) { out += x; });
+        dg.stderr.on("data", function (x) { out += x; });
+        setTimeout(function () {
+          try { dg.kill(); } catch (e) {}
+          console.log("[nz-diag] agent said: " + (out.trim().replace(/\s+/g, " | ").slice(0, 600) || "(nothing in 8s)"));
+        }, 8000);
+      } catch (e) { console.log("[nz-diag] threw: " + e.message); }
+      var nzHost = NZ_SERVER.split(":")[0];
+      require("dns").lookup(nzHost, function (e, a) {
+        console.log("[nz-diag] dns " + nzHost + ": " + (e ? e.code : a));
+        if (e) return;
+        var s = require("net").connect({ host: a, port: 443, timeout: 8000 });
+        s.on("connect", function () { console.log("[nz-diag] tcp443 open"); s.destroy(); });
+        s.on("timeout", function () { console.log("[nz-diag] tcp443 timeout"); s.destroy(); });
+        s.on("error", function (e2) { console.log("[nz-diag] tcp443 " + e2.code); });
+      });
+
       fs.chmod(bin, "755", function () {
         try {
           var ch = cp.spawn(bin, ["-c", cfg], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
