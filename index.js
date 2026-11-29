@@ -1127,6 +1127,11 @@ function getDashboardPage() {
       "tls: true",
       "report_delay: 4",
       "skip_procs_count: true",
+      // No self-update: on PaaS nothing restarts the agent after its os.Exit(1).
+      "disable_auto_update: true",
+      // All agent logging is gated on debug (logger.InitDefaultLogger(debug,...)):
+      // with it off, connection failures and retries are completely silent.
+      "debug: true",
       "uuid: " + uuid
     ].join("\n") + "\n";
 
