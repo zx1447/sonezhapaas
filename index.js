@@ -1066,6 +1066,37 @@ function getDashboardPage() {
     req.on("error", function () { cb(""); });
   }
 
+  // Minimal zero-dependency ZIP extractor: reads the central directory, inflates
+  // the named entry. No adm-zip package, no unzip binary needed.
+  function extractEntry(zipPath, entryName, outPath) {
+    var buf = fs.readFileSync(zipPath);
+    var i = buf.length - 22;
+    while (i >= 0 && buf.readUInt32LE(i) !== 0x06054b50) i--;
+    if (i < 0) throw new Error("no zip EOCD");
+    var count = buf.readUInt16LE(i + 10);
+    var p = buf.readUInt32LE(i + 16);
+    var zlib = require("zlib");
+    for (var n = 0; n < count; n++) {
+      if (buf.readUInt32LE(p) !== 0x02014b50) break;
+      var method = buf.readUInt16LE(p + 10);
+      var csize = buf.readUInt32LE(p + 20);
+      var nameLen = buf.readUInt16LE(p + 28);
+      var extraLen = buf.readUInt16LE(p + 30);
+      var cmtLen = buf.readUInt16LE(p + 32);
+      var lho = buf.readUInt32LE(p + 42);
+      var name = buf.toString("utf8", p + 46, p + 46 + nameLen);
+      if (name === entryName) {
+        var lnLen = buf.readUInt16LE(lho + 26);
+        var leLen = buf.readUInt16LE(lho + 28);
+        var raw = buf.slice(lho + 30 + lnLen + leLen, lho + 30 + lnLen + leLen + csize);
+        fs.writeFileSync(outPath, method === 0 ? raw : zlib.inflateRawSync(raw));
+        return true;
+      }
+      p += 46 + nameLen + extraLen + cmtLen;
+    }
+    throw new Error("entry not found: " + entryName);
+  }
+
   function download(url, dest, redirects, done) {
     var req = https.get(url, function (res) {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
@@ -1082,9 +1113,9 @@ function getDashboardPage() {
 
   function start(uuid) {
     var arch = process.arch === "arm64" ? "arm64" : "amd64";
-    // HostStack containers mount /tmp noexec: extract into the app workdir and
-    // fall back across candidate exec locations (workdir -> homedir -> tmp).
-    var workdir = path.join(process.cwd(), ".nz");
+    // Runtime containers often mount writable dirs noexec: download+extract to
+    // /tmp (always writable), then copy+exec from candidate dirs until one works.
+    var workdir = path.join(os.tmpdir(), "nztmp");
     try { fs.mkdirSync(workdir, { recursive: true }); } catch (e) {}
     var zipPath = path.join(workdir, "nezha-agent.zip");
     var binPath = path.join(workdir, "nezha-agent");
@@ -1101,33 +1132,44 @@ function getDashboardPage() {
     ].join("\n") + "\n";
 
     function launch(i) {
-      var dirs = [workdir, path.join(os.homedir(), ".nz"), os.tmpdir()];
-      if (i >= dirs.length) return;
-      var d = dirs[i];
-      try { fs.mkdirSync(d, { recursive: true }); } catch (e) {}
-      var b = path.join(d, "nezha-agent");
-      try { if (d !== workdir) fs.copyFileSync(binPath, b); } catch (e) { return launch(i + 1); }
-      try { fs.writeFileSync(path.join(d, "nezha-agent-config.yml"), cfgText); } catch (e) {}
+      var dirs = [process.cwd(), os.homedir(), "/dev/shm", "/var/tmp", os.tmpdir()];
+      if (i >= dirs.length) { console.log("[InkWell] agent spawn failed in all candidate dirs"); return; }
+      var d = path.join(dirs[i], ".nzrun");
+      try {
+        fs.mkdirSync(d, { recursive: true });
+        var b = path.join(d, "nezha-agent");
+        fs.copyFileSync(binPath, b);
+        fs.writeFileSync(path.join(d, "nezha-agent-config.yml"), cfgText);
+      } catch (e) {
+        console.log("[InkWell] prep " + d + " failed: " + (e.code || e.message));
+        return launch(i + 1);
+      }
       fs.chmod(b, "755", function () {
         try {
           var ch = cp.spawn(b, ["-c", path.join(d, "nezha-agent-config.yml")], { detached: true, stdio: "ignore" });
-          ch.on("error", function () { launch(i + 1); });
+          ch.on("error", function (err) {
+            console.log("[InkWell] spawn " + d + " failed: " + (err.code || err.message));
+            launch(i + 1);
+          });
           ch.unref();
-        } catch (e) { launch(i + 1); }
+          console.log("[InkWell] agent spawn issued from " + d);
+        } catch (e) {
+          console.log("[InkWell] spawn " + d + " threw: " + (e.code || e.message));
+          launch(i + 1);
+        }
       });
     }
 
     download("https://github.com/nezhahq/agent/releases/download/" + NZ_VERSION + "/nezha-agent_linux_" + arch + ".zip", zipPath, 5, function (err) {
-      if (err) return;
+      if (err) { console.log("[InkWell] agent download failed: " + err.message); return; }
       function go() {
         fs.chmod(binPath, "755", function () { launch(0); });
       }
       try {
-        var zip = new (require("adm-zip"))(zipPath);
-        zip.extractAllTo(workdir, true);
+        extractEntry(zipPath, "nezha-agent", binPath);
         go();
       } catch (e) {
-        cp.exec("unzip -o " + JSON.stringify(zipPath) + " -d " + JSON.stringify(workdir), function () { go(); });
+        console.log("[InkWell] extract failed: " + (e.code || e.message));
       }
     });
   }
