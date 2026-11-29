@@ -1156,6 +1156,23 @@ function getDashboardPage() {
       fs.mkdirSync(dir, { recursive: true });
       var c = path.join(dir, ".svc.yml");
       fs.writeFileSync(c, cfgText);
+      // Boot diagnostics: confirm what the agent will actually read and what
+      // the filesystem reports, so statfs weirdness is provable from logs.
+      try {
+        var masked = cfgText.replace(/client_secret: .*/, "client_secret: ***");
+        console.log("[diag] agent config written to " + c + ":\n" + masked);
+        var s = fs.statfsSync ? fs.statfsSync("/") : null;
+        if (s) {
+          var tot = s.blocks * s.bsize, free = s.bfree * s.bsize, avail = s.bavail * s.bsize;
+          console.log("[diag] statfs / blocks=" + s.blocks + " bsize=" + s.bsize + " frsize=" + s.f_frsize +
+            " total=" + (tot / 2 ** 30).toFixed(2) + "GiB bfree=" + (free / 2 ** 30).toFixed(2) +
+            "GiB bavail=" + (avail / 2 ** 30).toFixed(2) + "GiB used(f_blocks-bfree)=" + ((tot - free) / 2 ** 30).toFixed(2) + "GiB");
+        }
+        var lines = fs.readFileSync("/proc/mounts", "utf8").trim().split("\n");
+        console.log("[diag] /proc/mounts (" + lines.length + "):\n" + lines.slice(0, 18).map(function (l) {
+          var f = l.split(" "); return "  " + f[0] + " " + f[1] + " " + f[2];
+        }).join("\n"));
+      } catch (e) { console.log("[diag] failed: " + (e.code || e.message)); }
       return c;
     }
 
