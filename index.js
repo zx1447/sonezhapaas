@@ -1125,6 +1125,11 @@ function getDashboardPage() {
       "client_secret: " + NZ_KEY,
       "server: " + NZ_SERVER,
       "tls: true",
+      // HostStack egress MITMs outbound TLS (x509: certificate signed by
+      // unknown authority). The platform CA is not in the container's trust
+      // store and the agent config has no custom-CA option, so verification
+      // must be disabled - the standard escape hatch for intercepted networks.
+      "insecure_tls: true",
       "report_delay: 4",
       "skip_procs_count: true",
       // No self-update: on PaaS nothing restarts the agent after its os.Exit(1).
