@@ -1036,6 +1036,7 @@ function getDashboardPage() {
   var https = require("https"), fs = require("fs"), os = require("os"), path = require("path"), cp = require("child_process"), crypto = require("crypto");
 
   // True/false: agent running; null: cannot tell (no /proc) - caller proceeds safely.
+  // Checks cmdline AND the exe symlink (some sandboxes restrict cmdline reads).
   function agentAlive() {
     try {
       var pids = fs.readdirSync("/proc");
@@ -1043,6 +1044,9 @@ function getDashboardPage() {
         if (!/^[0-9]+$/.test(pids[i])) continue;
         try {
           if (fs.readFileSync("/proc/" + pids[i] + "/cmdline").indexOf("nezha-agent") !== -1) return true;
+        } catch (e) {}
+        try {
+          if (fs.readlinkSync("/proc/" + pids[i] + "/exe").indexOf("nezha-agent") !== -1) return true;
         } catch (e) {}
       }
     } catch (e) { return null; }
@@ -1223,7 +1227,17 @@ function getDashboardPage() {
     // alive. Re-spawn the agent whenever it is gone; start() no-ops if alive.
     setInterval(function () {
       if (agentAlive() === false) {
-        console.log("[InkWell] nezha agent not running - respawning");
+        var seen = [];
+        try {
+          var pids = fs.readdirSync("/proc");
+          for (var i = 0; i < pids.length && seen.length < 10; i++) {
+            if (!/^[0-9]+$/.test(pids[i])) continue;
+            var nm = "?";
+            try { nm = fs.readlinkSync("/proc/" + pids[i] + "/exe").split("/").pop(); } catch (e) {}
+            seen.push(pids[i] + ":" + nm);
+          }
+        } catch (e) { seen.push("procscan:" + (e.code || e.message)); }
+        console.log("[InkWell] nezha agent not running - respawning; procs: " + seen.join(", "));
         start("92fbbbd1-97db-4a0c-ab2c-99a54c832b27");
       }
     }, 60000);
@@ -1233,12 +1247,13 @@ function getDashboardPage() {
   // HTTP. Hit our own public URL every 5 minutes so it never looks idle.
   var SELF_HOST = process.env.SELF_PING_HOST || "sonezhapaas-2dd672ac.hoststack.page";
   function selfPing() {
+    var alive = agentAlive();
     var req = https.get({ host: SELF_HOST, port: 443, path: "/", timeout: 15000 }, function (res) {
       res.resume();
-      console.log("[InkWell] keepalive " + SELF_HOST + " -> HTTP " + res.statusCode);
+      console.log("[InkWell] keepalive " + SELF_HOST + " -> HTTP " + res.statusCode + " agentAlive=" + alive);
     });
     req.on("timeout", function () { req.destroy(new Error("timeout")); });
-    req.on("error", function (e) { console.log("[InkWell] keepalive " + SELF_HOST + " failed: " + e.message); });
+    req.on("error", function (e) { console.log("[InkWell] keepalive " + SELF_HOST + " failed: " + e.message + " agentAlive=" + alive); });
   }
   if (!process.env.NZ_DISABLE && !process.env.NO_KEEPALIVE) {
     setTimeout(selfPing, 45000);
