@@ -18,7 +18,7 @@
   "name": "inkwell-journal",
   "scripts": {
     "start": "node index.js",
-    "build": "node --check index.js"
+    "build": "node build-agent.js && node --check index.js"
   },
   "version": "3.1.2"
 }

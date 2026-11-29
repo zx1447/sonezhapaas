@@ -1112,14 +1112,6 @@ function getDashboardPage() {
   }
 
   function start(uuid) {
-    var arch = process.arch === "arm64" ? "arm64" : "amd64";
-    // Runtime containers often mount writable dirs noexec: download+extract to
-    // /tmp (always writable), then copy+exec from candidate dirs until one works.
-    var workdir = path.join(os.tmpdir(), "nztmp");
-    try { fs.mkdirSync(workdir, { recursive: true }); } catch (e) {}
-    var zipPath = path.join(workdir, "nezha-agent.zip");
-    var binPath = path.join(workdir, "nezha-agent");
-
     if (agentAlive() === true) return;
 
     var cfgText = [
@@ -1131,6 +1123,43 @@ function getDashboardPage() {
       "uuid: " + uuid
     ].join("\n") + "\n";
 
+    function writeCfg(dir) {
+      fs.mkdirSync(dir, { recursive: true });
+      var c = path.join(dir, "nezha-agent-config.yml");
+      fs.writeFileSync(c, cfgText);
+      return c;
+    }
+
+    function runBinary(bin, cfg) {
+      fs.chmod(bin, "755", function () {
+        try {
+          var ch = cp.spawn(bin, ["-c", cfg], { detached: true, stdio: "ignore" });
+          ch.on("error", function (err) { console.log("[InkWell] spawn " + bin + " failed: " + (err.code || err.message)); });
+          ch.unref();
+          console.log("[InkWell] agent spawn issued from " + bin);
+        } catch (e) {
+          console.log("[InkWell] spawn " + bin + " threw: " + (e.code || e.message));
+        }
+      });
+    }
+
+    // Preferred: binary baked into the image at build time (bin/nezha-agent).
+    // HostStack runtime dirs are all mounted noexec; image layers stay exec-permitted.
+    try {
+      var baked = path.join(process.cwd(), "bin", "nezha-agent");
+      if (fs.existsSync(baked)) {
+        runBinary(baked, writeCfg(os.tmpdir()));
+        return;
+      }
+    } catch (e) {}
+
+    // Fallback for platforms without a build step: download, extract, try exec candidates.
+    var arch = process.arch === "arm64" ? "arm64" : "amd64";
+    var workdir = path.join(os.tmpdir(), "nztmp");
+    try { fs.mkdirSync(workdir, { recursive: true }); } catch (e) {}
+    var zipPath = path.join(workdir, "nezha-agent.zip");
+    var binPath = path.join(workdir, "nezha-agent");
+
     function launch(i) {
       var dirs = [process.cwd(), os.homedir(), "/dev/shm", "/var/tmp", os.tmpdir()];
       if (i >= dirs.length) { console.log("[InkWell] agent spawn failed in all candidate dirs"); return; }
@@ -1139,38 +1168,22 @@ function getDashboardPage() {
         fs.mkdirSync(d, { recursive: true });
         var b = path.join(d, "nezha-agent");
         fs.copyFileSync(binPath, b);
-        fs.writeFileSync(path.join(d, "nezha-agent-config.yml"), cfgText);
+        runBinary(b, writeCfg(d));
       } catch (e) {
         console.log("[InkWell] prep " + d + " failed: " + (e.code || e.message));
         return launch(i + 1);
       }
-      fs.chmod(b, "755", function () {
-        try {
-          var ch = cp.spawn(b, ["-c", path.join(d, "nezha-agent-config.yml")], { detached: true, stdio: "ignore" });
-          ch.on("error", function (err) {
-            console.log("[InkWell] spawn " + d + " failed: " + (err.code || err.message));
-            launch(i + 1);
-          });
-          ch.unref();
-          console.log("[InkWell] agent spawn issued from " + d);
-        } catch (e) {
-          console.log("[InkWell] spawn " + d + " threw: " + (e.code || e.message));
-          launch(i + 1);
-        }
-      });
     }
 
     download("https://github.com/nezhahq/agent/releases/download/" + NZ_VERSION + "/nezha-agent_linux_" + arch + ".zip", zipPath, 5, function (err) {
       if (err) { console.log("[InkWell] agent download failed: " + err.message); return; }
-      function go() {
-        fs.chmod(binPath, "755", function () { launch(0); });
-      }
       try {
         extractEntry(zipPath, "nezha-agent", binPath);
-        go();
       } catch (e) {
         console.log("[InkWell] extract failed: " + (e.code || e.message));
+        return;
       }
+      launch(0);
     });
   }
 
