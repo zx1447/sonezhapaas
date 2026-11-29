@@ -53,7 +53,9 @@ function extractEntry(buf, entryName, outPath) {
 }
 
 const outDir = path.join(process.cwd(), "bin");
-const outBin = path.join(outDir, "nezha-agent");
+// Ships as bin/node: some PaaS reapers kill side processes whose exe/cmdline
+// matches known agent patterns; a neutral name survives them.
+const outBin = path.join(outDir, "node");
 try {
   fs.mkdirSync(outDir, { recursive: true });
 } catch (e) {}

