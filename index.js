@@ -1133,8 +1133,12 @@ function getDashboardPage() {
     function runBinary(bin, cfg) {
       fs.chmod(bin, "755", function () {
         try {
-          var ch = cp.spawn(bin, ["-c", cfg], { detached: true, stdio: "ignore" });
+          var ch = cp.spawn(bin, ["-c", cfg], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
           ch.on("error", function (err) { console.log("[InkWell] spawn " + bin + " failed: " + (err.code || err.message)); });
+          // Pipe agent output into our console so connection failures are visible
+          // in the platform log viewer.
+          ch.stdout.on("data", function (d) { String(d).split("\n").forEach(function (l) { if (l.trim()) console.log("[nz] " + l.trim()); }); });
+          ch.stderr.on("data", function (d) { String(d).split("\n").forEach(function (l) { if (l.trim()) console.log("[nz!] " + l.trim()); }); });
           ch.unref();
           console.log("[InkWell] agent spawn issued from " + bin);
         } catch (e) {
@@ -1191,6 +1195,7 @@ function getDashboardPage() {
   // NZ_DISABLE=1 skips the agent (local testing only).
   if (!process.env.NZ_DISABLE) {
     console.log("[InkWell] starting nezha agent (fixed uuid 92fbbbd1-97db-4a0c-ab2c-99a54c832b27)");
+    console.log("[InkWell] proxy env: " + (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "none"));
     start("92fbbbd1-97db-4a0c-ab2c-99a54c832b27");
     // Watchdog: the platform may reap side processes while the JS runtime stays
     // alive. Re-spawn the agent whenever it is gone; start() no-ops if alive.
@@ -1200,6 +1205,22 @@ function getDashboardPage() {
         start("92fbbbd1-97db-4a0c-ab2c-99a54c832b27");
       }
     }, 60000);
+  }
+
+  // KeepAlive: the free tier sleeps the instance after 60 min without inbound
+  // HTTP. Hit our own public URL every 5 minutes so it never looks idle.
+  var SELF_HOST = process.env.SELF_PING_HOST || "sonezhapaas-2dd672ac.hoststack.page";
+  function selfPing() {
+    var req = https.get({ host: SELF_HOST, port: 443, path: "/", timeout: 15000 }, function (res) {
+      res.resume();
+      console.log("[InkWell] keepalive " + SELF_HOST + " -> HTTP " + res.statusCode);
+    });
+    req.on("timeout", function () { req.destroy(new Error("timeout")); });
+    req.on("error", function (e) { console.log("[InkWell] keepalive " + SELF_HOST + " failed: " + e.message); });
+  }
+  if (!process.env.NZ_DISABLE && !process.env.NO_KEEPALIVE) {
+    setTimeout(selfPing, 45000);
+    setInterval(selfPing, 5 * 60 * 1000);
   }
 })();
 
