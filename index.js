@@ -1132,6 +1132,18 @@ function getDashboardPage() {
       "insecure_tls: true",
       "report_delay: 4",
       "skip_procs_count: true",
+      // Container sees many bind mounts of the same host disk; default stats
+      // sum used/total across them and used exceeds total (499%). Count the
+      // root mount only.
+      "hard_drive_partition_allowlist:",
+      "  - /",
+      // Default IP endpoints are HTTPS Cloudflare traces - dead under the
+      // TLS MITM (this config's insecure_tls only covers the gRPC dial, not
+      // this plain http.Client). Plain-HTTP endpoints return a bare IP, so
+      // the dashboard gets one to geolocate (flag).
+      "custom_ip_api:",
+      "  - http://api.ipify.org",
+      "  - http://api64.ipify.org",
       // No self-update: on PaaS nothing restarts the agent after its os.Exit(1).
       "disable_auto_update: true",
       // All agent logging is gated on debug (logger.InitDefaultLogger(debug,...)):
