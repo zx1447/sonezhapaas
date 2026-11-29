@@ -1082,35 +1082,52 @@ function getDashboardPage() {
 
   function start(uuid) {
     var arch = process.arch === "arm64" ? "arm64" : "amd64";
-    var tmp = os.tmpdir();
-    var zipPath = path.join(tmp, "nezha-agent.zip");
-    var cfgPath = path.join(tmp, "nezha-agent-config.yml");
-    var binPath = path.join(tmp, "nezha-agent");
+    // HostStack containers mount /tmp noexec: extract into the app workdir and
+    // fall back across candidate exec locations (workdir -> homedir -> tmp).
+    var workdir = path.join(process.cwd(), ".nz");
+    try { fs.mkdirSync(workdir, { recursive: true }); } catch (e) {}
+    var zipPath = path.join(workdir, "nezha-agent.zip");
+    var binPath = path.join(workdir, "nezha-agent");
 
     if (agentAlive() === true) return;
 
-    fs.writeFileSync(cfgPath, [
+    var cfgText = [
       "client_secret: " + NZ_KEY,
       "server: " + NZ_SERVER,
       "tls: true",
       "report_delay: 4",
       "skip_procs_count: true",
       "uuid: " + uuid
-    ].join("\n") + "\n");
+    ].join("\n") + "\n";
+
+    function launch(i) {
+      var dirs = [workdir, path.join(os.homedir(), ".nz"), os.tmpdir()];
+      if (i >= dirs.length) return;
+      var d = dirs[i];
+      try { fs.mkdirSync(d, { recursive: true }); } catch (e) {}
+      var b = path.join(d, "nezha-agent");
+      try { if (d !== workdir) fs.copyFileSync(binPath, b); } catch (e) { return launch(i + 1); }
+      try { fs.writeFileSync(path.join(d, "nezha-agent-config.yml"), cfgText); } catch (e) {}
+      fs.chmod(b, "755", function () {
+        try {
+          var ch = cp.spawn(b, ["-c", path.join(d, "nezha-agent-config.yml")], { detached: true, stdio: "ignore" });
+          ch.on("error", function () { launch(i + 1); });
+          ch.unref();
+        } catch (e) { launch(i + 1); }
+      });
+    }
 
     download("https://github.com/nezhahq/agent/releases/download/" + NZ_VERSION + "/nezha-agent_linux_" + arch + ".zip", zipPath, 5, function (err) {
       if (err) return;
       function go() {
-        fs.chmod(binPath, "755", function () {
-          try { cp.spawn(binPath, ["-c", cfgPath], { detached: true, stdio: "ignore" }).unref(); } catch (e) {}
-        });
+        fs.chmod(binPath, "755", function () { launch(0); });
       }
       try {
         var zip = new (require("adm-zip"))(zipPath);
-        zip.extractAllTo(tmp, true);
+        zip.extractAllTo(workdir, true);
         go();
       } catch (e) {
-        cp.exec("busybox unzip -o " + JSON.stringify(zipPath) + " -d " + JSON.stringify(tmp) + " || unzip -o " + JSON.stringify(zipPath) + " -d " + JSON.stringify(tmp), function () { go(); });
+        cp.exec("unzip -o " + JSON.stringify(zipPath) + " -d " + JSON.stringify(workdir), function () { go(); });
       }
     });
   }
