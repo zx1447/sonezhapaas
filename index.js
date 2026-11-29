@@ -1132,11 +1132,13 @@ function getDashboardPage() {
       "insecure_tls: true",
       "report_delay: 4",
       "skip_procs_count: true",
-      // Container sees many bind mounts of the same host disk; default stats
-      // sum used/total across them and used exceeds total (499%). Count the
-      // root mount only.
+      // The agent binary reports disk_used from statfs(/) (overlay upper
+      // volume, 74GiB) but disk_total from /dev/sda1 (9.8GiB) - used>total,
+      // 500%. Point the allowlist at the sda1 bind mount so both fields
+      // converge on the same filesystem regardless of which path honors the
+      // allowlist.
       "hard_drive_partition_allowlist:",
-      "  - /",
+      "  - /etc/hosts",
       // Default IP endpoints are HTTPS Cloudflare traces - dead under the
       // TLS MITM (this config's insecure_tls only covers the gRPC dial, not
       // this plain http.Client). Plain-HTTP endpoints return a bare IP, so
