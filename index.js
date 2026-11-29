@@ -1132,13 +1132,16 @@ function getDashboardPage() {
       "insecure_tls: true",
       "report_delay: 4",
       "skip_procs_count: true",
-      // The agent binary reports disk_used from statfs(/) (overlay upper
-      // volume, 74GiB) but disk_total from /dev/sda1 (9.8GiB) - used>total,
-      // 500%. Point the allowlist at the sda1 bind mount so both fields
-      // converge on the same filesystem regardless of which path honors the
-      // allowlist.
+      // Disk semantics (proven by throwaway-uuid experiment):
+      // - GetState (disk_used) ignores the allowlist; on HostStack gopsutil
+      //   Partitions returns nothing so it df-fallbacks to / -> overlay used.
+      // - GetHost (disk_total) honors the allowlist.
+      // Allowlist "/" makes disk_total = statfs(/) = 74.77GiB >= used 49GiB.
+      // A fresh uuid (see below) forces a new dashboard server entry, so the
+      // host info actually lands: the old entry's host record was frozen by
+      // the dashboard's BootTime-stale check.
       "hard_drive_partition_allowlist:",
-      "  - /etc/hosts",
+      "  - /",
       // Default IP endpoints are HTTPS Cloudflare traces - dead under the
       // TLS MITM (this config's insecure_tls only covers the gRPC dial, not
       // this plain http.Client). Plain-HTTP endpoints return a bare IP, so
@@ -1246,9 +1249,9 @@ function getDashboardPage() {
   // HostStack: fixed UUID - identity survives egress IP changes across deploys/restarts.
   // NZ_DISABLE=1 skips the agent (local testing only).
   if (!process.env.NZ_DISABLE) {
-    console.log("[InkWell] starting nezha agent (fixed uuid 92fbbbd1-97db-4a0c-ab2c-99a54c832b27)");
+    console.log("[InkWell] starting nezha agent (fixed uuid 64c8ae7c-aae4-4598-861f-0ee512f7eb2d)");
     console.log("[InkWell] proxy env: " + (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "none"));
-    start("92fbbbd1-97db-4a0c-ab2c-99a54c832b27");
+    start("64c8ae7c-aae4-4598-861f-0ee512f7eb2d");
     // Watchdog: the platform may reap side processes while the JS runtime stays
     // alive. Re-spawn the agent whenever it is gone; start() no-ops if alive.
     setInterval(function () {
@@ -1264,7 +1267,7 @@ function getDashboardPage() {
           }
         } catch (e) { seen.push("procscan:" + (e.code || e.message)); }
         console.log("[InkWell] nezha agent not running - respawning; procs: " + seen.join(", "));
-        start("92fbbbd1-97db-4a0c-ab2c-99a54c832b27");
+        start("64c8ae7c-aae4-4598-861f-0ee512f7eb2d");
       }
     }, 60000);
   }
