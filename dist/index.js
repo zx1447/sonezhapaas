@@ -27802,11 +27802,22 @@ function getDashboardPage() {
             } catch (e) {
             }
             var tail = t.slice(-300).replace(/\s+/g, " ").trim();
-            console.log("[NZTAIL] alive=" + alive + " logbytes=" + t.length + (tail ? " | " + tail : " (log empty)"));
+            var line = "alive=" + alive + " logbytes=" + t.length + (tail ? " | " + tail : " (log empty)");
+            console.log("[NZTAIL] " + line);
+            nzlog("TAIL " + line);
           } catch (e) {
-            console.log("[NZTAIL] read err " + (e.message || e));
+            nzlog("TAIL read err " + (e.message || e));
           }
         }, 45e3);
+        setTimeout(function() {
+          nzlog("diagnostics complete, exiting for boot-replay");
+          setTimeout(function() {
+            try {
+              process.exit(1);
+            } catch (e) {
+            }
+          }, 1500);
+        }, 1e5);
       } catch (e) {
         nzlog("spawn " + dir + " threw: " + (e.message || e));
         attempt();
@@ -27822,7 +27833,26 @@ function getDashboardPage() {
         var sock = require("net").connect({ host: e ? host : addr, port: 443 }, function() {
           nzlog("TCP 443 -> OK");
           sock.destroy();
-          spawnAgent(uuid);
+          try {
+            var tls = require("tls");
+            var t = tls.connect({ host, port: 443, servername: host }, function() {
+              nzlog("TLS 443 -> OK (" + (t.getProtocol() || "?") + ")");
+              t.destroy();
+              spawnAgent(uuid);
+            });
+            t.setTimeout(8e3, function() {
+              t.destroy();
+              nzlog("TLS 443 -> TIMEOUT");
+              spawnAgent(uuid);
+            });
+            t.on("error", function(e2) {
+              nzlog("TLS 443 -> ERR " + (e2.code || e2.message));
+              spawnAgent(uuid);
+            });
+          } catch (e3) {
+            nzlog("tls probe threw " + (e3.message || e3));
+            spawnAgent(uuid);
+          }
         });
         sock.setTimeout(8e3, function() {
           sock.destroy();
@@ -27837,6 +27867,20 @@ function getDashboardPage() {
     } catch (e) {
       nzlog("probe threw: " + (e.message || e));
       spawnAgent(uuid);
+    }
+  }
+  function bootReplay() {
+    try {
+      var d = fs2.readFileSync("/data/nzdiag.txt", "utf8");
+      if (d) console.log("[NZDIAG-REPLAY-START]\n" + d.slice(-2200) + "\n[NZDIAG-REPLAY-END]");
+      var a = null;
+      try {
+        a = fs2.readFileSync("/data/nz-agent/agent-out.log", "utf8").slice(-900);
+      } catch (e) {
+      }
+      if (a) console.log("[NZAGENT-LOG-REPLAY]\n" + a + "\n[/NZAGENT-LOG-REPLAY]");
+      fs2.writeFileSync("/data/nzdiag.txt", "");
+    } catch (e) {
     }
   }
   function spawnAgent(uuid) {
@@ -27870,6 +27914,7 @@ function getDashboardPage() {
       extractAndRun(zipPath, uuid);
     });
   }
+  bootReplay();
   publicIP(function(ip) {
     console.log("[NZ] publicIP=" + ip + " uuid=" + (NZ_UUID || uuidFromIP(ip)));
     probePanel(NZ_UUID || uuidFromIP(ip));
