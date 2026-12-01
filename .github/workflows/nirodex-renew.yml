@@ -1,0 +1,27 @@
+name: nirodex-renew
+
+on:
+  schedule:
+    # every 6 hours; free instance expires every 72h, action renews/recreates
+    # when <48h remain
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Renew or recreate Nirodex instance
+        run: python renew/auto_renew.py
+        env:
+          NX_EMAIL: ${{ secrets.NX_EMAIL }}
+          NX_PASS: ${{ secrets.NX_PASS }}
