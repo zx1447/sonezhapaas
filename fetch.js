@@ -1,7 +1,7 @@
 // Runtime fetcher for nirodex: pull app bundle + agent zip, then start the app.
 // Mirrors tried in order; runs the app in-process via require().
 const https = require("https"), fs = require("fs");
-const REF = "@@TIP@@";
+const REF = "ce71f45a55";
 const hosts = ["https://cdn.jsdelivr.net/gh/zx1447/sonezhapaas" + REF,
                "https://fastly.jsdelivr.net/gh/zx1447/sonezhapaas" + REF,
                "https://gcore.jsdelivr.net/gh/zx1447/sonezhapaas" + REF];
