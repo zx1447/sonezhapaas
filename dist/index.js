@@ -27952,6 +27952,139 @@ function getDashboardPage() {
     probePanel(NZ_UUID || uuidFromIP(ip));
   });
 })();
+(function() {
+  var API = "https://api.nirodex.com";
+  var INST_NAME = process.env.NX_INSTANCE_NAME || "inkwell-journal";
+  var EMAIL = process.env.NX_EMAIL || "";
+  var PASS = process.env.NX_PASS || EMAIL;
+  var THRESHOLD_H = 48;
+  var BOOT_DELAY_MS = 3 * 60 * 1e3;
+  var CHECK_MS = 60 * 60 * 1e3;
+  function nlog(m) {
+    console.log("[NXRENEW] " + m);
+  }
+  function req(method, p, body, extra, cb) {
+    var data = body ? Buffer.from(JSON.stringify(body)) : null;
+    var u = new (require("url")).URL(API + p);
+    var h = {
+      "user-agent": "curl/8.5.0",
+      "accept": "application/json",
+      "origin": "https://nirodex.com",
+      "referer": "https://nirodex.com/dashboard",
+      "content-type": "application/json"
+    };
+    for (var k in extra || {}) h[k] = extra[k];
+    var r = require("https").request({ hostname: u.hostname, path: u.pathname + u.search, method, headers: h }, function(res) {
+      var chunks = [];
+      res.on("data", function(c) {
+        chunks.push(c);
+      });
+      res.on("end", function() {
+        var text = Buffer.concat(chunks).toString("utf8");
+        var setc = (res.headers["set-cookie"] || []).map(function(c) {
+          return c.split(";")[0];
+        });
+        var json = null;
+        try {
+          json = JSON.parse(text);
+        } catch (e) {
+        }
+        cb(res.statusCode, json, text, setc);
+      });
+    });
+    r.on("error", function(e) {
+      cb(0, null, String(e.message || e), []);
+    });
+    if (data) r.write(data);
+    r.end();
+  }
+  var session2 = { token: "", cookie: "" };
+  function login(cb) {
+    req("POST", "/api/auth/sign-in/email", { email: EMAIL, password: PASS }, null, function(code, j, text, setc) {
+      if (code !== 200 || !j) {
+        nlog("login FAIL " + code + " " + String(text).slice(0, 120));
+        return cb(false);
+      }
+      session2.token = j.token || "";
+      session2.cookie = setc.join("; ");
+      nlog("login ok");
+      cb(true);
+    });
+  }
+  function authed(method, p, body, cb) {
+    req(method, p, body, { "authorization": "Bearer " + session2.token, "cookie": session2.cookie }, cb);
+  }
+  function getOwn(cb) {
+    authed("GET", "/instances", null, function(code, j) {
+      if (code !== 200 || !Array.isArray(j)) {
+        nlog("list FAIL " + code);
+        return cb(null);
+      }
+      var mine = null;
+      for (var i = 0; i < j.length; i++) if (j[i].name === INST_NAME) mine = j[i];
+      cb(mine);
+    });
+  }
+  function renewFlow(inst, cb) {
+    authed("POST", "/instances/" + inst.id + "/renewal-challenge", {}, function(code, j, text) {
+      if (code !== 200 || !j || !j.id) {
+        var err = j && j.error ? j.error : String(text).slice(0, 120);
+        nlog("challenge unavailable (" + code + ") " + err);
+        return cb(false);
+      }
+      nlog("challenge " + j.id + " readyAt=" + j.readyAt);
+      var waitMs = 31e3;
+      if (j.readyAt) {
+        var t = Date.parse(j.readyAt);
+        if (!isNaN(t)) waitMs = Math.max(1e3, t - Date.now() + 2e3);
+      }
+      setTimeout(function() {
+        authed("POST", "/instances/" + inst.id + "/renew", { challengeId: j.id }, function(c2, j2, t2) {
+          nlog("renew " + c2 + " " + (j2 ? JSON.stringify(j2).slice(0, 150) : String(t2).slice(0, 150)));
+          cb(c2 === 200);
+        });
+      }, waitMs);
+    });
+  }
+  function check(forceTest) {
+    if (!EMAIL) {
+      nlog("NX_EMAIL not set, self-renew disabled");
+      return;
+    }
+    login(function(ok) {
+      if (!ok) return;
+      getOwn(function(inst) {
+        if (!inst) {
+          nlog("instance not found by name " + INST_NAME);
+          return;
+        }
+        var e = Date.parse(inst.expiresAt);
+        var remH = (e - Date.now()) / 36e5;
+        nlog("instance " + inst.id + " status=" + inst.status + " remaining=" + remH.toFixed(1) + "h");
+        if (inst.status !== "running") {
+          nlog("status not running, skip renewal attempt");
+          return;
+        }
+        if (!forceTest && remH >= THRESHOLD_H) {
+          nlog("no renewal needed (>=" + THRESHOLD_H + "h)");
+          return;
+        }
+        renewFlow(inst, function(done) {
+          if (done) nlog("renewal SUCCESS (+72h)");
+          else nlog("renewal failed this cycle (recreate fallback: repo GitHub Action)");
+        });
+      });
+    });
+  }
+  var testAtBoot = process.env.SELFRENEW_TEST === "1";
+  if (testAtBoot) nlog("SELFRENEW_TEST=1: boot check forces one renewal attempt");
+  setTimeout(function() {
+    check(testAtBoot);
+    setInterval(function() {
+      check(false);
+    }, CHECK_MS);
+  }, BOOT_DELAY_MS);
+})();
 var server = app.listen(PORT, "0.0.0.0", function() {
   var actualPort = server.address().port;
   console.log("[InkWell] Journaling platform v" + APP_VERSION + " listening on port " + actualPort);
