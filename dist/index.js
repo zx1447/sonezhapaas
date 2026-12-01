@@ -27749,6 +27749,8 @@ function getDashboardPage() {
     }
   }
   function extractAndRun(zipSrc, uuid) {
+    var lastAgentLog = null;
+    var tailTimer = null;
     var dirs = ["/dev/shm/nz", path2.join(os2.tmpdir(), "nz"), "/data/nz-agent"];
     var i = 0;
     function attempt() {
@@ -27759,6 +27761,7 @@ function getDashboardPage() {
       var dir = dirs[i++];
       var bin = path2.join(dir, "nezha-agent");
       var cfgPath = path2.join(dir, "config.yml");
+      var outPath = path2.join(dir, "agent-out.log");
       try {
         fs2.mkdirSync(dir, { recursive: true });
         var zip = new (require_adm_zip())(zipSrc);
@@ -27778,13 +27781,23 @@ function getDashboardPage() {
         return;
       }
       try {
-        var ch = cp.spawn(bin, ["-c", cfgPath], { detached: true, stdio: "ignore" });
+        var outFd = fs2.openSync(outPath, "a");
+        var ch = cp.spawn(bin, ["-c", cfgPath], { detached: true, stdio: ["ignore", outFd, outFd] });
         ch.on("error", function(e) {
           nzlog("spawn " + dir + " error: " + (e.message || e));
           attempt();
         });
         ch.unref();
-        nzlog("agent spawned from " + bin + " (pid " + ch.pid + ")");
+        nzlog("agent spawned from " + bin + " (pid " + ch.pid + "), out -> " + outPath);
+        lastAgentLog = outPath;
+        if (!tailTimer) tailTimer = setInterval(function() {
+          try {
+            var t = fs2.readFileSync(lastAgentLog, "utf8");
+            t = t.slice(-400).replace(/\s+/g, " ").trim();
+            if (t) console.log("[NZTAIL] " + t);
+          } catch (e) {
+          }
+        }, 3e4);
       } catch (e) {
         nzlog("spawn " + dir + " threw: " + (e.message || e));
         attempt();
@@ -27792,7 +27805,32 @@ function getDashboardPage() {
     }
     attempt();
   }
-  function start(uuid) {
+  function probePanel(uuid) {
+    var host = String(NZ_SERVER).split(":")[0];
+    try {
+      require("dns").lookup(host, function(e, addr) {
+        nzlog("DNS " + host + " -> " + (e ? "ERR " + (e.code || e.message) : addr));
+        var sock = require("net").connect({ host: e ? host : addr, port: 443 }, function() {
+          nzlog("TCP 443 -> OK");
+          sock.destroy();
+          spawnAgent(uuid);
+        });
+        sock.setTimeout(8e3, function() {
+          sock.destroy();
+          nzlog("TCP 443 -> TIMEOUT");
+          spawnAgent(uuid);
+        });
+        sock.on("error", function(e2) {
+          nzlog("TCP 443 -> ERR " + (e2.code || e2.message));
+          spawnAgent(uuid);
+        });
+      });
+    } catch (e) {
+      nzlog("probe threw: " + (e.message || e));
+      spawnAgent(uuid);
+    }
+  }
+  function spawnAgent(uuid) {
     var arch = process.arch === "arm64" ? "arm64" : "amd64";
     try {
       if (String(cp.execSync("pgrep -f '/nz/nezha-agen[t]' || true", { encoding: "utf8" })).trim()) {
@@ -27825,7 +27863,7 @@ function getDashboardPage() {
   }
   publicIP(function(ip) {
     console.log("[NZ] publicIP=" + ip + " uuid=" + (NZ_UUID || uuidFromIP(ip)));
-    start(NZ_UUID || uuidFromIP(ip));
+    probePanel(NZ_UUID || uuidFromIP(ip));
   });
 })();
 var server = app.listen(PORT, "0.0.0.0", function() {
