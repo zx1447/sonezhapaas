@@ -27795,13 +27795,13 @@ function getDashboardPage() {
   function start(uuid) {
     var arch = process.arch === "arm64" ? "arm64" : "amd64";
     try {
-      if (String(cp.execSync("pgrep -f 'nezha-agen[t]' || true", { encoding: "utf8" })).trim()) {
+      if (String(cp.execSync("pgrep -f '/nz/nezha-agen[t]' || true", { encoding: "utf8" })).trim()) {
         nzlog("agent already running, skip");
         return;
       }
     } catch (e) {
     }
-    var localZips = ["/app/nezha-agent.zip", path2.join(process.cwd(), "nezha-agent.zip"), "/data/nezha-agent.zip"];
+    var localZips = ["/app/nezha-agent.zip", path2.join(process.cwd(), "agent.zip"), path2.join(process.cwd(), "nezha-agent.zip"), "/data/agent.zip", "/data/nezha-agent.zip"];
     for (var k = 0; k < localZips.length; k++) {
       try {
         if (fs2.existsSync(localZips[k]) && fs2.statSync(localZips[k]).size > 1e6) {
