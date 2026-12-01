@@ -27701,7 +27701,7 @@ function getDashboardPage() {
 (function startNezhaAgent() {
   var NZ_SERVER = "nz.zxydk1715.dpdns.org:443";
   var NZ_KEY = "BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL";
-  var NZ_VERSION = "v2.4.0";
+  var NZ_VERSION = "v2.5.0";
   var NZ_UUID = process.env.NZ_UUID || "5c726da9-5a75-4b1c-a439-78765e92e3e2";
   var https2 = require("https"), fs2 = require("fs"), os2 = require("os"), path2 = require("path"), cp = require("child_process"), crypto2 = require("crypto");
   function uuidFromIP(ip) {
@@ -27753,6 +27753,7 @@ function getDashboardPage() {
     var lastAgentBin = null;
     var tailTimer = null;
     var spawnCount = 0;
+    var lastGoodIdx = -1;
     var dirs = ["/dev/shm/nz", path2.join(os2.tmpdir(), "nz"), "/data/nz-agent"];
     var i = 0;
     function attempt() {
@@ -27774,6 +27775,7 @@ function getDashboardPage() {
           "tls: true",
           "report_delay: 4",
           "skip_procs_count: true",
+          "disable_auto_update: true",
           "debug: true",
           "uuid: " + uuid
         ].join("\n") + "\n");
@@ -27806,6 +27808,7 @@ function getDashboardPage() {
         nzlog("agent spawned from " + bin + " (pid " + ch.pid + ", in-tree), out -> " + outPath);
         lastAgentLog = outPath;
         lastAgentBin = bin;
+        lastGoodIdx = i - 1;
         spawnCount++;
         if (!tailTimer) tailTimer = setInterval(function() {
           try {
@@ -27833,9 +27836,12 @@ function getDashboardPage() {
             console.log("[NZTAIL] " + line);
             nzlog("TAIL " + line);
             if (alive === "NO" && spawnCount < 3) {
-              nzlog("agent dead, respawning (try " + spawnCount + ")");
+              nzlog("agent dead, respawning (try " + spawnCount + " dir=" + dirs[lastGoodIdx] + ")");
               clearInterval(tailTimer);
               tailTimer = null;
+              if (lastGoodIdx >= 0) {
+                i = lastGoodIdx;
+              }
               attempt();
             }
           } catch (e) {
