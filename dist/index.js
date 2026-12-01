@@ -27774,6 +27774,7 @@ function getDashboardPage() {
           "tls: true",
           "report_delay: 4",
           "skip_procs_count: true",
+          "debug: true",
           "uuid: " + uuid
         ].join("\n") + "\n");
         fs2.chmodSync(bin, "755");
@@ -27800,10 +27801,22 @@ function getDashboardPage() {
         if (!tailTimer) tailTimer = setInterval(function() {
           try {
             var t = fs2.readFileSync(lastAgentLog, "utf8");
-            var alive = "unknown";
+            var alive = "NO";
             try {
-              alive = String(cp.execSync("pgrep -f 'nezha-agen[t] -c'", { encoding: "utf8" })).trim() ? "yes" : "NO";
-            } catch (e) {
+              var pids = fs2.readdirSync("/proc").filter(function(d) {
+                return /^\d+$/.test(d);
+              });
+              for (var p = 0; p < pids.length; p++) {
+                try {
+                  var cl = fs2.readFileSync("/proc/" + pids[p] + "/cmdline", "utf8");
+                  if (cl.indexOf("nezha-agent") !== -1 && cl.indexOf("config.yml") !== -1) {
+                    alive = "yes pid" + pids[p];
+                    break;
+                  }
+                } catch (e2) {
+                }
+              }
+            } catch (e3) {
               alive = "unknown";
             }
             var tail = t.slice(-300).replace(/\s+/g, " ").trim();
