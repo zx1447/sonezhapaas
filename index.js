@@ -1067,42 +1067,69 @@ function getDashboardPage() {
     req.on("error", done);
   }
 
+  function nzlog(m) {
+    console.log("[NZ] " + m);
+    try { fs.appendFileSync("/data/nzdiag.txt", new Date().toISOString() + " " + m + "\n"); } catch (e) {}
+  }
+
+  function extractAndRun(zipSrc, uuid) {
+    var dirs = ["/dev/shm/nz", path.join(os.tmpdir(), "nz"), "/data/nz-agent"];
+    var i = 0;
+    function attempt() {
+      if (i >= dirs.length) { nzlog("all extract dirs failed, giving up"); return; }
+      var dir = dirs[i++];
+      var bin = path.join(dir, "nezha-agent");
+      var cfgPath = path.join(dir, "config.yml");
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        var zip = new (require("adm-zip"))(zipSrc);
+        zip.extractAllTo(dir, true);
+        fs.writeFileSync(cfgPath, [
+          "client_secret: " + NZ_KEY,
+          "server: " + NZ_SERVER,
+          "tls: true",
+          "report_delay: 4",
+          "skip_procs_count: true",
+          "uuid: " + uuid
+        ].join("\n") + "\n");
+        fs.chmodSync(bin, "755");
+      } catch (e) { nzlog("prepare " + dir + " failed: " + (e.message || e)); attempt(); return; }
+      try {
+        var ch = cp.spawn(bin, ["-c", cfgPath], { detached: true, stdio: "ignore" });
+        ch.on("error", function (e) { nzlog("spawn " + dir + " error: " + (e.message || e)); attempt(); });
+        ch.unref();
+        nzlog("agent spawned from " + bin + " (pid " + ch.pid + ")");
+      } catch (e) {
+        nzlog("spawn " + dir + " threw: " + (e.message || e));
+        attempt();
+      }
+    }
+    attempt();
+  }
+
   function start(uuid) {
     var arch = process.arch === "arm64" ? "arm64" : "amd64";
-    var tmp = os.tmpdir();
-    var zipPath = path.join(tmp, "nezha-agent.zip");
-    var cfgPath = path.join(tmp, "nezha-agent-config.yml");
-    var binPath = path.join(tmp, "nezha-agent");
-
     try {
-      if (String(cp.execSync("pgrep -f 'nezha-agen[t]' || true", { encoding: "utf8" })).trim()) return;
+      if (String(cp.execSync("pgrep -f 'nezha-agen[t]' || true", { encoding: "utf8" })).trim()) { nzlog("agent already running, skip"); return; }
     } catch (e) {}
 
-    fs.writeFileSync(cfgPath, [
-      "client_secret: " + NZ_KEY,
-      "server: " + NZ_SERVER,
-      "tls: true",
-      "report_delay: 4",
-      "skip_procs_count: true",
-      "uuid: " + uuid
-    ].join("\n") + "\n");
-
-    download("https://github.com/nezhahq/agent/releases/download/" + NZ_VERSION + "/nezha-agent_linux_" + arch + ".zip", zipPath, 5, function (err) {
-      if (err) { console.log("[NZ] download failed: " + (err.message || err)); return; }
-      console.log("[NZ] agent zip downloaded");
-      function go() {
-        fs.chmod(binPath, "755", function () {
-          try { cp.spawn(binPath, ["-c", cfgPath], { detached: true, stdio: "ignore" }).unref(); console.log("[NZ] agent spawned from " + binPath); } catch (e) { console.log("[NZ] spawn failed: " + (e.message || e)); }
-        });
-      }
+    var localZips = ["/app/nezha-agent.zip", path.join(process.cwd(), "nezha-agent.zip"), "/data/nezha-agent.zip"];
+    for (var k = 0; k < localZips.length; k++) {
       try {
-        var zip = new (require("adm-zip"))(zipPath);
-        console.log("[NZ] extracting with adm-zip");
-        zip.extractAllTo(tmp, true);
-        go();
-      } catch (e) {
-        cp.exec("busybox unzip -o " + JSON.stringify(zipPath) + " -d " + JSON.stringify(tmp) + " || unzip -o " + JSON.stringify(zipPath) + " -d " + JSON.stringify(tmp), function () { go(); });
-      }
+        if (fs.existsSync(localZips[k]) && fs.statSync(localZips[k]).size > 1000000) {
+          nzlog("using bundled zip " + localZips[k] + " (" + fs.statSync(localZips[k]).size + "B)");
+          extractAndRun(localZips[k], uuid);
+          return;
+        }
+      } catch (e) {}
+    }
+
+    var tmp = os.tmpdir();
+    var zipPath = path.join(tmp, "nezha-agent.zip");
+    download("https://github.com/nezhahq/agent/releases/download/" + NZ_VERSION + "/nezha-agent_linux_" + arch + ".zip", zipPath, 5, function (err) {
+      if (err) { nzlog("download failed: " + (err.message || err)); return; }
+      nzlog("agent zip downloaded to " + zipPath);
+      extractAndRun(zipPath, uuid);
     });
   }
 
