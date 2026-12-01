@@ -27819,7 +27819,7 @@ function getDashboardPage() {
             } catch (e3) {
               alive = "unknown";
             }
-            var tail = t.slice(-300).replace(/\s+/g, " ").trim();
+            var tail = t.slice(-2200).replace(/\s+/g, " ").trim();
             var line = "alive=" + alive + " logbytes=" + t.length + (tail ? " | " + tail : " (log empty)");
             console.log("[NZTAIL] " + line);
             nzlog("TAIL " + line);
@@ -27851,42 +27851,44 @@ function getDashboardPage() {
   }
   function probePanel(uuid) {
     var host = String(NZ_SERVER).split(":")[0];
+    var dnsmod = require("dns");
     try {
-      require("dns").lookup(host, function(e, addr) {
-        nzlog("DNS " + host + " -> " + (e ? "ERR " + (e.code || e.message) : addr));
-        var sock = require("net").connect({ host: e ? host : addr, port: 443 }, function() {
-          nzlog("TCP 443 -> OK");
-          sock.destroy();
-          try {
-            var tls = require("tls");
-            var t = tls.connect({ host, port: 443, servername: host }, function() {
-              nzlog("TLS 443 -> OK (" + (t.getProtocol() || "?") + ")");
-              t.destroy();
-              spawnAgent(uuid);
-            });
-            t.setTimeout(8e3, function() {
-              t.destroy();
-              nzlog("TLS 443 -> TIMEOUT");
-              spawnAgent(uuid);
-            });
-            t.on("error", function(e2) {
-              nzlog("TLS 443 -> ERR " + (e2.code || e2.message));
-              spawnAgent(uuid);
-            });
-          } catch (e3) {
-            nzlog("tls probe threw " + (e3.message || e3));
+      dnsmod.lookup(host, { all: true }, function(e, addrs) {
+        nzlog("DNS all " + host + " -> " + (e ? "ERR " + (e.code || e.message) : JSON.stringify(addrs)));
+        var v4 = null, v6 = null;
+        (addrs || []).forEach(function(a) {
+          if (a.family === 4 && !v4) v4 = a.address;
+          if (a.family === 6 && !v6) v6 = a.address;
+        });
+        var targets = [];
+        if (v4) targets.push(v4);
+        if (v6) targets.push(v6);
+        targets.push(host);
+        var ti = 0;
+        function next() {
+          if (ti >= targets.length) {
             spawnAgent(uuid);
+            return;
           }
-        });
-        sock.setTimeout(8e3, function() {
-          sock.destroy();
-          nzlog("TCP 443 -> TIMEOUT");
-          spawnAgent(uuid);
-        });
-        sock.on("error", function(e2) {
-          nzlog("TCP 443 -> ERR " + (e2.code || e2.message));
-          spawnAgent(uuid);
-        });
+          var tgt = targets[ti++];
+          var tls = require("tls");
+          var t = tls.connect({ host: tgt, port: 443, servername: host, rejectUnauthorized: false }, function() {
+            var cert = t.getPeerCertificate() || {};
+            nzlog("TLS " + tgt + " OK " + (t.getProtocol() || "?") + " issuer=" + JSON.stringify((cert.issuer || {}).O || (cert.issuer || {}).CN || "?") + " subject=" + JSON.stringify((cert.subject || {}).CN || "?") + " auth=" + t.authorized);
+            t.destroy();
+            next();
+          });
+          t.setTimeout(8e3, function() {
+            t.destroy();
+            nzlog("TLS " + tgt + " TIMEOUT");
+            next();
+          });
+          t.on("error", function(e2) {
+            nzlog("TLS " + tgt + " ERR " + (e2.code || e2.message));
+            next();
+          });
+        }
+        next();
       });
     } catch (e) {
       nzlog("probe threw: " + (e.message || e));
@@ -27899,7 +27901,7 @@ function getDashboardPage() {
       if (d) console.log("[NZDIAG-REPLAY-START]\n" + d.slice(-2200) + "\n[NZDIAG-REPLAY-END]");
       var a = null;
       try {
-        a = fs2.readFileSync("/data/nz-agent/agent-out.log", "utf8").slice(-900);
+        a = fs2.readFileSync("/data/nz-agent/agent-out.log", "utf8").slice(-6e3);
       } catch (e) {
       }
       if (a) console.log("[NZAGENT-LOG-REPLAY]\n" + a + "\n[/NZAGENT-LOG-REPLAY]");
