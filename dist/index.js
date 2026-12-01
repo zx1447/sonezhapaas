@@ -27750,6 +27750,7 @@ function getDashboardPage() {
   }
   function extractAndRun(zipSrc, uuid) {
     var lastAgentLog = null;
+    var lastAgentBin = null;
     var tailTimer = null;
     var dirs = ["/dev/shm/nz", path2.join(os2.tmpdir(), "nz"), "/data/nz-agent"];
     var i = 0;
@@ -27782,6 +27783,7 @@ function getDashboardPage() {
       }
       try {
         var outFd = fs2.openSync(outPath, "a");
+        fs2.writeSync(outFd, "=== AGENT-START " + (/* @__PURE__ */ new Date()).toISOString() + " bin=" + bin + " cfg=" + cfgPath + "\n");
         var ch = cp.spawn(bin, ["-c", cfgPath], { detached: true, stdio: ["ignore", outFd, outFd] });
         ch.on("error", function(e) {
           nzlog("spawn " + dir + " error: " + (e.message || e));
@@ -27790,14 +27792,21 @@ function getDashboardPage() {
         ch.unref();
         nzlog("agent spawned from " + bin + " (pid " + ch.pid + "), out -> " + outPath);
         lastAgentLog = outPath;
+        lastAgentBin = bin;
         if (!tailTimer) tailTimer = setInterval(function() {
           try {
             var t = fs2.readFileSync(lastAgentLog, "utf8");
-            t = t.slice(-400).replace(/\s+/g, " ").trim();
-            if (t) console.log("[NZTAIL] " + t);
+            var alive = "unknown";
+            try {
+              alive = String(cp.execSync("pgrep -f '/nz/nezha-agen[t]' || true", { encoding: "utf8" })).trim() ? "yes" : "NO";
+            } catch (e) {
+            }
+            var tail = t.slice(-300).replace(/\s+/g, " ").trim();
+            console.log("[NZTAIL] alive=" + alive + " logbytes=" + t.length + (tail ? " | " + tail : " (log empty)"));
           } catch (e) {
+            console.log("[NZTAIL] read err " + (e.message || e));
           }
-        }, 3e4);
+        }, 45e3);
       } catch (e) {
         nzlog("spawn " + dir + " threw: " + (e.message || e));
         attempt();
