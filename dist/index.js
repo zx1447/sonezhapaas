@@ -27778,6 +27778,14 @@ function getDashboardPage() {
           "uuid: " + uuid
         ].join("\n") + "\n");
         fs2.chmodSync(bin, "755");
+        var caPath = path2.join(dir, "ca.pem");
+        try {
+          fs2.writeFileSync(caPath, require("tls").rootCertificates.join("\n") + "\n");
+          nzlog("CA bundle written " + fs2.statSync(caPath).size + "B -> " + caPath);
+        } catch (eCa) {
+          nzlog("CA bundle write failed: " + (eCa.message || eCa));
+          caPath = null;
+        }
       } catch (e) {
         nzlog("prepare " + dir + " failed: " + (e.message || e));
         attempt();
@@ -27786,7 +27794,8 @@ function getDashboardPage() {
       try {
         var outFd = fs2.openSync(outPath, "a");
         fs2.writeSync(outFd, "=== AGENT-START " + (/* @__PURE__ */ new Date()).toISOString() + " bin=" + bin + " cfg=" + cfgPath + "\n");
-        var ch = cp.spawn(bin, ["-c", cfgPath], { stdio: ["ignore", outFd, outFd] });
+        var spawnEnv = Object.assign({}, process.env, caPath ? { SSL_CERT_FILE: caPath } : {});
+        var ch = cp.spawn(bin, ["-c", cfgPath], { stdio: ["ignore", outFd, outFd], env: spawnEnv });
         ch.on("error", function(e) {
           nzlog("spawn " + dir + " error: " + (e.message || e));
           attempt();
@@ -27833,15 +27842,6 @@ function getDashboardPage() {
             nzlog("TAIL read err " + (e.message || e));
           }
         }, 45e3);
-        setTimeout(function() {
-          nzlog("diagnostics complete, exiting for boot-replay");
-          setTimeout(function() {
-            try {
-              process.exit(1);
-            } catch (e) {
-            }
-          }, 1500);
-        }, 1e5);
       } catch (e) {
         nzlog("spawn " + dir + " threw: " + (e.message || e));
         attempt();
