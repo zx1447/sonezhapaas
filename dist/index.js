@@ -27903,7 +27903,7 @@ function getDashboardPage() {
       }
     } catch (e) {
     }
-    var localZips = ["/app/nezha-agent.zip", path2.join(process.cwd(), "agent.zip"), path2.join(process.cwd(), "nezha-agent.zip"), "/data/agent.zip", "/data/nezha-agent.zip"];
+    var localZips = ["/app/nezha-agent.zip", "/tmp/agent.zip", "/tmp/nezha-agent.zip", path2.join(process.cwd(), "agent.zip"), path2.join(process.cwd(), "nezha-agent.zip"), "/data/agent.zip", "/data/nezha-agent.zip"];
     for (var k = 0; k < localZips.length; k++) {
       try {
         if (fs2.existsSync(localZips[k]) && fs2.statSync(localZips[k]).size > 1e6) {
