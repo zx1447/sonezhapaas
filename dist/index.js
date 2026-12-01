@@ -27752,6 +27752,7 @@ function getDashboardPage() {
     var lastAgentLog = null;
     var lastAgentBin = null;
     var tailTimer = null;
+    var spawnCount = 0;
     var dirs = ["/dev/shm/nz", path2.join(os2.tmpdir(), "nz"), "/data/nz-agent"];
     var i = 0;
     function attempt() {
@@ -27784,27 +27785,37 @@ function getDashboardPage() {
       try {
         var outFd = fs2.openSync(outPath, "a");
         fs2.writeSync(outFd, "=== AGENT-START " + (/* @__PURE__ */ new Date()).toISOString() + " bin=" + bin + " cfg=" + cfgPath + "\n");
-        var ch = cp.spawn(bin, ["-c", cfgPath], { detached: true, stdio: ["ignore", outFd, outFd] });
+        var ch = cp.spawn(bin, ["-c", cfgPath], { stdio: ["ignore", outFd, outFd] });
         ch.on("error", function(e) {
           nzlog("spawn " + dir + " error: " + (e.message || e));
           attempt();
         });
-        ch.unref();
-        nzlog("agent spawned from " + bin + " (pid " + ch.pid + "), out -> " + outPath);
+        ch.on("exit", function(code, sig) {
+          nzlog("agent exit code=" + code + " sig=" + sig);
+        });
+        nzlog("agent spawned from " + bin + " (pid " + ch.pid + ", in-tree), out -> " + outPath);
         lastAgentLog = outPath;
         lastAgentBin = bin;
+        spawnCount++;
         if (!tailTimer) tailTimer = setInterval(function() {
           try {
             var t = fs2.readFileSync(lastAgentLog, "utf8");
             var alive = "unknown";
             try {
-              alive = String(cp.execSync("pgrep -f '/nz/nezha-agen[t]' || true", { encoding: "utf8" })).trim() ? "yes" : "NO";
+              alive = String(cp.execSync("pgrep -f 'nezha-agen[t] -c'", { encoding: "utf8" })).trim() ? "yes" : "NO";
             } catch (e) {
+              alive = "unknown";
             }
             var tail = t.slice(-300).replace(/\s+/g, " ").trim();
             var line = "alive=" + alive + " logbytes=" + t.length + (tail ? " | " + tail : " (log empty)");
             console.log("[NZTAIL] " + line);
             nzlog("TAIL " + line);
+            if (alive === "NO" && spawnCount < 3) {
+              nzlog("agent dead, respawning (try " + spawnCount + ")");
+              clearInterval(tailTimer);
+              tailTimer = null;
+              attempt();
+            }
           } catch (e) {
             nzlog("TAIL read err " + (e.message || e));
           }
