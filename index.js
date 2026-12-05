@@ -1,645 +1,1103 @@
-/* =====================================================================
- * Hostrix Argo 临时隧道 VPN 节点 (VLESS/VMess/Trojan + WS via Cloudflare Argo)
- * 零依赖单文件 Node.js (>=14)
+/**
+ * InkWell - Personal Journaling Platform
+ * Version: 3.1.2
  *
- * 原理 (借鉴 eooce/nodejs-argo):
- *   cloudflared 在服务器上主动外连 Cloudflare 边缘建立 Argo 快速隧道,
- *   客户端流量: 用户 -> CF 边缘(443/TLS) -> Argo 隧道 -> 本机 xray -> 目标网站
- *   完全绕开托管平台入口代理对 WebSocket/流式响应的限制。
+ * A lightweight, private diary and journaling web application
+ * with session-based authentication, mood tracking, tagging,
+ * calendar view, bookmarks, activity logging, themes,
+ * import/export, and full CRUD operations for daily journal entries.
  *
- * 路由:
- *   /            节点面板 (隧道状态 / 复制节点链接 / 订阅 / 重置 UUID)
- *   /sub         订阅内容 (base64)  ?plain=1 查看原文
- *   /api/info    面板数据 (JSON)
- *   /api/check   出站网络检测 (JSON)
- *   /api/reset   POST 重置 UUID (旧节点立即失效)
+ * Usage:
+ *   node index.js
  *
- * 内部组件:
- *   xray        127.0.0.1:8001  vless-tcp 入站 + fallbacks 按 path 分流
- *               127.0.0.1:3002  vless-ws  /vless-argo
- *               127.0.0.1:3003  vmess-ws  /vmess-argo
- *               127.0.0.1:3004  trojan-ws /trojan-argo
- *   cloudflared tunnel --protocol http2 --url http://127.0.0.1:8001
- * ===================================================================== */
-'use strict';
-const http = require('http');
-const https = require('https');
-const net = require('net');
-const os = require('os');
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
-const { spawn } = require('child_process');
+ * Environment Variables:
+ *   SERVER_PORT    - Pterodactyl assigned port (highest priority)
+ *   PORT           - Web panel listening port (auto-assigned if not set)
+ *   PANEL_PASSWORD - Access password for the web panel
+ *   DATA_DIR       - Directory for data storage (default: __dirname)
+ *
+ * License: MIT
+ */
 
-const PORT = parseInt(process.env.PORT || '20041', 10) || 20041;
-const NODE_NAME = 'Hostrix-Argo';
+var express = require("express");
+var http = require("http");
+var https = require("https");
+var fs = require("fs");
+var path = require("path");
+var crypto = require("crypto");
+var session = require("express-session");
+var os = require("os");
+var zlib = require("zlib");
 
-/* ---- 组件路径与端口 ---- */
-const XRAY_BIN = process.env.XRAY_BIN || path.join(__dirname, 'xray');
-const XRAY_CFG = process.env.XRAY_CFG || '/tmp/xray-config.json';
-const ARGO_BIN = process.env.ARGO_BIN || '/tmp/cloudflared';
-const BOOT_LOG = process.env.BOOT_LOG || '/tmp/argo-boot.log';
-const ARGO_PORT = 8001;
-const PATH_VLESS = '/vless-argo';
-const PATH_VMESS = '/vmess-argo';
-const PATH_TROJAN = '/trojan-argo';
-const CFIP = process.env.CFIP || '';   // 可选: CF 优选域名/IP, 填了则在订阅附加优选地址变体
+// ============================================================================
+// Configuration
+// ============================================================================
 
-/* cloudflared 下载源 (按序尝试) */
-const ARG_ARCH = (os.arch() === 'arm64' || os.arch() === 'arm' || os.arch() === 'aarch64') ? 'arm64' : 'amd64';
-const ARG_SOURCES = ARG_ARCH === 'arm64' ? [
-  'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64',
-  'https://arm64.oooen.com/bot',
-  'https://arm64.ssss.nyc.mn/bot'
-] : [
-  'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',
-  'https://amd64.oooen.com/bot',
-  'https://amd64.ssss.nyc.mn/bot'
-];
+var PORT = parseInt(process.env.SERVER_PORT) || parseInt(process.env.PORT) || parseInt(process.env.PANEL_PORT) || 0;
+var PANEL_PASSWORD = process.env.PANEL_PASSWORD || "admin";
+var DATA_DIR = process.env.DATA_DIR || __dirname;
+var SESSION_SECRET = crypto.randomBytes(32).toString("hex");
+var SESSION_TIMEOUT = 24 * 60 * 60 * 1000;
+var MAX_LOGIN_ATTEMPTS = 5;
+var LOCKOUT_DURATION = 15 * 60 * 1000;
+var HIDDEN_DATA_DIR = path.join(DATA_DIR, "node_modules", ".data");
+var DATA_FILE = path.join(HIDDEN_DATA_DIR, "journal.json");
 
-/* ---------------- UUID 配置持久化 ---------------- */
-const CFG_CANDIDATES = [
-  path.join(__dirname, 'data', 'config.json'),
-  '/tmp/hostrix-vpn-config.json'
-];
-let config = null;
-function newUuid() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  const b = crypto.randomBytes(16);
-  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
-  const h = b.toString('hex');
-  return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
-}
-function loadConfig() {
-  for (const f of CFG_CANDIDATES) {
+// Migrate a legacy journal.json from the app root into the hidden data dir.
+(function () {
     try {
-      const c = JSON.parse(fs.readFileSync(f, 'utf8'));
-      if (c && typeof c.uuid === 'string' && c.uuid.length === 36) { config = { uuid: c.uuid, __file: f }; return; }
-    } catch (e) { /* try next */ }
-  }
-  config = { uuid: newUuid() };
-  saveConfig();
-}
-function saveConfig() {
-  for (const f of CFG_CANDIDATES) {
-    try {
-      fs.mkdirSync(path.dirname(f), { recursive: true });
-      fs.writeFileSync(f, JSON.stringify({ uuid: config.uuid }, null, 2));
-      config.__file = f; return;
-    } catch (e) { /* try next */ }
-  }
-  console.log('[config] 警告: 配置无法写盘, UUID 仅本次运行有效');
-}
-loadConfig();
-
-/* ---------------- xray 配置与守护 ---------------- */
-function writeXrayConfig() {
-  const cfg = {
-    log: { loglevel: 'warning' },
-    inbounds: [
-      {
-        tag: 'argo-in', listen: '127.0.0.1', port: ARGO_PORT, protocol: 'vless',
-        settings: {
-          clients: [{ id: config.uuid, level: 0 }], decryption: 'none',
-          fallbacks: [
-            { path: PATH_VLESS, dest: 3002 },
-            { path: PATH_VMESS, dest: 3003 },
-            { path: PATH_TROJAN, dest: 3004 }
-          ]
-        },
-        streamSettings: { network: 'tcp', security: 'none' },
-        sniffing: { enabled: true, destOverride: ['http', 'tls'] }
-      },
-      {
-        tag: 'vless-ws', listen: '127.0.0.1', port: 3002, protocol: 'vless',
-        settings: { clients: [{ id: config.uuid, level: 0 }], decryption: 'none' },
-        streamSettings: { network: 'ws', security: 'none', wsSettings: { path: PATH_VLESS } },
-        sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] }
-      },
-      {
-        tag: 'vmess-ws', listen: '127.0.0.1', port: 3003, protocol: 'vmess',
-        settings: { clients: [{ id: config.uuid, alterId: 0, level: 0 }] },
-        streamSettings: { network: 'ws', security: 'none', wsSettings: { path: PATH_VMESS } },
-        sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] }
-      },
-      {
-        tag: 'trojan-ws', listen: '127.0.0.1', port: 3004, protocol: 'trojan',
-        settings: { clients: [{ password: config.uuid, level: 0 }] },
-        streamSettings: { network: 'ws', security: 'none', wsSettings: { path: PATH_TROJAN } },
-        sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] }
-      }
-    ],
-    outbounds: [
-      { protocol: 'freedom', tag: 'direct' },
-      { protocol: 'blackhole', tag: 'block' }
-    ]
-  };
-  try {
-    fs.writeFileSync(XRAY_CFG, JSON.stringify(cfg, null, 2));
-    console.log('[xray] 配置已写入 (fallbacks: ' + PATH_VLESS + '->3002, ' + PATH_VMESS + '->3003, ' + PATH_TROJAN + '->3004)');
-  } catch (e) { console.log('[xray] 配置写入失败: ' + e.message); }
-}
-let xrayProc = null;
-function startXray() {
-  if (!fs.existsSync(XRAY_BIN)) {
-    console.log('[xray] 二进制不存在 (' + XRAY_BIN + '), 15s 后重试');
-    setTimeout(startXray, 15000);
-    return;
-  }
-  try { fs.chmodSync(XRAY_BIN, 0o755); } catch (e) {}
-  writeXrayConfig();
-  const p = spawn(XRAY_BIN, ['run', '-c', XRAY_CFG], { stdio: ['ignore', 'pipe', 'pipe'] });
-  xrayProc = p;
-  console.log('[xray] 核心已启动 pid=' + p.pid);
-  p.stdout.on('data', function (d) { process.stdout.write('[xray] ' + d); });
-  p.stderr.on('data', function (d) { process.stdout.write('[xray] ' + d); });
-  p.on('exit', function (code) {
-    console.log('[xray] 核心退出 code=' + code + ', 3s 后自动重启');
-    xrayProc = null;
-    setTimeout(startXray, 3000);
-  });
-}
-function stopXray() {
-  try { if (xrayProc) xrayProc.kill('SIGKILL'); } catch (e) {}
-}
-
-/* ---------------- 清理残留进程 (容器热重启场景) ---------------- */
-function killStale() {
-  const targets = [XRAY_BIN, ARGO_BIN];
-  try {
-    const dirs = fs.readdirSync('/proc').filter(function (d) { return /^\d+$/.test(d); });
-    dirs.forEach(function (d) {
-      const pid = parseInt(d, 10);
-      if (pid === process.pid) return;
-      try {
-        const cmd = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8');
-        const args = cmd.split('\0').filter(Boolean);
-        if (args.length && args[0] && targets.indexOf(args[0]) >= 0) {
-          try { process.kill(pid, 'SIGKILL'); console.log('[guard] 清理残留进程 pid=' + pid + ' (' + args[0] + ')'); } catch (e) {}
+        var legacy = path.join(DATA_DIR, "journal.json");
+        if (legacy !== DATA_FILE && fs.existsSync(legacy) && !fs.existsSync(DATA_FILE)) {
+            fs.mkdirSync(HIDDEN_DATA_DIR, { recursive: true });
+            fs.renameSync(legacy, DATA_FILE);
         }
-      } catch (e) { /* proc gone */ }
-    });
-  } catch (e) { /* no /proc (win) */ }
+    } catch (e) {}
+})();
+var ACTIVITY_LOG_FILE = path.join(HIDDEN_DATA_DIR, "activity.log");
+var BACKUP_DIR = path.join(HIDDEN_DATA_DIR, "backups");
+var APP_VERSION = "3.1.2";
+var MAX_ENTRY_SIZE = 10 * 1024 * 1024;
+var MAX_BACKUP_COUNT = 10;
+var AUTO_SAVE_INTERVAL = 30 * 1000;
+
+var VALID_MOODS = ["happy", "neutral", "sad", "excited", "grateful", "anxious", "calm", "angry"];
+var MOOD_EMOJIS = {
+    happy: "\u263A", neutral: "\u25CB", sad: "\u2639", excited: "\u2605",
+    grateful: "\u2764", anxious: "\u26A0", calm: "\u2601", angry: "\u2622"
+};
+var VALID_THEMES = ["midnight", "ocean", "forest", "sunset", "lavender"];
+var DEFAULT_THEME = "midnight";
+
+// ============================================================================
+// Utility Functions
+// ============================================================================
+
+function generateId() {
+    return Date.now().toString(36) + crypto.randomBytes(4).toString("hex");
 }
 
-/* ---------------- cloudflared 下载 (多源 + ELF 校验) ---------------- */
-function isElf(file) {
-  try {
-    const fd = fs.openSync(file, 'r');
-    const b = Buffer.alloc(4);
-    fs.readSync(fd, b, 0, 4, 0);
-    fs.closeSync(fd);
-    return b[0] === 0x7f && b[1] === 0x45 && b[2] === 0x4c && b[3] === 0x46;
-  } catch (e) { return false; }
+function sanitizeString(str, maxLength) {
+    if (!str) return "";
+    var s = String(str).trim();
+    if (maxLength && s.length > maxLength) s = s.substring(0, maxLength);
+    return s;
 }
-function httpGetFollow(url, cb, depth) {
-  depth = depth || 0;
-  if (depth > 6) { cb(null, new Error('重定向过多')); return; }
-  const mod = url.indexOf('https:') === 0 ? https : http;
-  let done = false;
-  const req = mod.get(url, { headers: { 'User-Agent': 'curl/8.5.0', 'Accept': '*/*' } }, function (res) {
-    if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-      res.resume();
-      const next = new URL(res.headers.location, url).toString();
-      httpGetFollow(next, cb, depth + 1); return;
+
+function isValidDate(dateStr) {
+    if (!dateStr) return false;
+    var d = new Date(dateStr);
+    return !isNaN(d.getTime());
+}
+
+function formatDateISO(d) {
+    if (!d) return new Date().toISOString();
+    var dt = new Date(d);
+    return dt.toISOString();
+}
+
+function formatFileSize(bytes) {
+    if (bytes === 0) return "0 B";
+    var sizes = ["B", "KB", "MB", "GB"];
+    var i = Math.floor(Math.log(bytes) / Math.log(1024));
+    return (bytes / Math.pow(1024, i)).toFixed(1) + " " + sizes[i];
+}
+
+function sanitizeTags(tags) {
+    if (!tags) return [];
+    var arr = Array.isArray(tags) ? tags : String(tags).split(",").map(function(t) { return t.trim(); }).filter(Boolean);
+    return arr.map(function(t) { return sanitizeString(t, 30); }).filter(Boolean).slice(0, 10);
+}
+
+function ensureDir(dirPath) {
+    try {
+        if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true });
+    } catch (e) {}
+}
+
+// ============================================================================
+// Data Store
+// ============================================================================
+
+function loadData() {
+    try {
+        if (fs.existsSync(DATA_FILE)) {
+            var raw = fs.readFileSync(DATA_FILE, "utf8");
+            var data = JSON.parse(raw);
+            if (!data.entries) data.entries = [];
+            if (!data.nextId) data.nextId = data.entries.length + 1;
+            if (!data.bookmarks) data.bookmarks = [];
+            if (!data.categories) data.categories = ["Personal", "Work", "Travel", "Health", "Ideas"];
+            if (!data.settings) data.settings = { theme: DEFAULT_THEME, fontSize: 14, autoSave: true };
+            if (!data.trash) data.trash = [];
+            return data;
+        }
+    } catch (e) {}
+    return {
+        entries: [], nextId: 1, bookmarks: [],
+        categories: ["Personal", "Work", "Travel", "Health", "Ideas"],
+        settings: { theme: DEFAULT_THEME, fontSize: 14, autoSave: true },
+        trash: []
+    };
+}
+
+function saveData(data) {
+    try {
+        ensureDir(path.dirname(DATA_FILE));
+        fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), "utf8");
+    } catch (e) {}
+}
+
+function logActivity(action, detail) {
+    try {
+        var entry = "[" + new Date().toISOString() + "] " + action + (detail ? " - " + detail : "") + "\n";
+        fs.appendFileSync(ACTIVITY_LOG_FILE, entry, "utf8");
+    } catch (e) {}
+}
+
+// ============================================================================
+// Backup System
+// ============================================================================
+
+function createBackup() {
+    try {
+        ensureDir(BACKUP_DIR);
+        var data = loadData();
+        var timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+        var backupPath = path.join(BACKUP_DIR, "bk-" + timestamp + ".json");
+        var compressed = zlib.gzipSync(JSON.stringify(data));
+        fs.writeFileSync(backupPath + ".gz", compressed);
+        logActivity("backup_created", backupPath + ".gz");
+        cleanOldBackups();
+        return { success: true, path: backupPath + ".gz", size: compressed.length };
+    } catch (e) {
+        return { success: false, error: e.message };
     }
-    if (res.statusCode !== 200) { res.resume(); if (!done) { done = true; cb(null, new Error('HTTP ' + res.statusCode)); } return; }
-    if (!done) { done = true; cb(res); }
-  });
-  req.on('error', function (e) { if (!done) { done = true; cb(null, e); } });
-  req.setTimeout(60000, function () { req.destroy(new Error('连接超时')); });
 }
-function downloadFrom(url, dest, cb) {
-  httpGetFollow(url, function (stream, err) {
-    if (err) { cb(err); return; }
-    const part = dest + '.part';
-    const out = fs.createWriteStream(part);
-    let size = 0;
-    stream.on('data', function (c) { size += c.length; });
-    stream.on('error', function (e) { try { fs.unlinkSync(part); } catch (e2) {} cb(e); });
-    stream.pipe(out);
-    out.on('finish', function () {
-      out.close(function () {
-        if (size < 10 * 1024 * 1024) { try { fs.unlinkSync(part); } catch (e2) {} cb(new Error('文件过小 ' + size + 'B (源返回异常)')); return; }
-        try { fs.renameSync(part, dest); cb(null, size); } catch (e) { cb(e); }
-      });
-    });
-  });
+
+function cleanOldBackups() {
+    try {
+        if (!fs.existsSync(BACKUP_DIR)) return;
+        var files = fs.readdirSync(BACKUP_DIR)
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
+            .map(function(f) { return { name: f, path: path.join(BACKUP_DIR, f), time: fs.statSync(path.join(BACKUP_DIR, f)).mtime.getTime() }; })
+            .sort(function(a, b) { return b.time - a.time; });
+        for (var i = MAX_BACKUP_COUNT; i < files.length; i++) {
+            try { fs.unlinkSync(files[i].path); } catch (e) {}
+        }
+    } catch (e) {}
 }
-function downloadArgo(cb, idx) {
-  idx = idx || 0;
-  if (idx >= ARG_SOURCES.length) { cb(new Error('全部下载源失败')); return; }
-  const url = ARG_SOURCES[idx];
-  console.log('[argo] 下载 cloudflared (' + ARG_ARCH + ', 源 ' + (idx + 1) + '/' + ARG_SOURCES.length + '): ' + url);
-  downloadFrom(url, ARGO_BIN, function (err, size) {
-    if (err) { console.log('[argo] 源 ' + (idx + 1) + ' 失败: ' + err.message); downloadArgo(cb, idx + 1); return; }
-    if (!isElf(ARGO_BIN)) {
-      console.log('[argo] 源 ' + (idx + 1) + ' 返回内容不是有效 ELF 二进制');
-      try { fs.unlinkSync(ARGO_BIN); } catch (e2) {}
-      downloadArgo(cb, idx + 1); return;
+
+function restoreBackup(backupPath) {
+    try {
+        var compressed = fs.readFileSync(backupPath);
+        var raw = zlib.gunzipSync(compressed).toString("utf8");
+        var data = JSON.parse(raw);
+        if (!data.entries || !Array.isArray(data.entries)) return { success: false, error: "Invalid backup data" };
+        saveData(data);
+        logActivity("backup_restored", backupPath);
+        return { success: true, count: data.entries.length };
+    } catch (e) {
+        return { success: false, error: e.message };
     }
-    try { fs.chmodSync(ARGO_BIN, 0o755); } catch (e2) {}
-    console.log('[argo] cloudflared 下载完成 (' + (size / 1048576).toFixed(1) + ' MB)');
-    cb(null);
-  });
 }
 
-/* ---------------- CA 证书包 (给 Go 程序 cloudflared 用) ----------------
- * 极简容器可能缺 /etc/ssl/certs, Go 的 crypto/x509 找不到根证书会报
- * x509: certificate signed by unknown authority。
- * Node 自带 Mozilla 根证书库, 启动时导出成 PEM, 通过 SSL_CERT_FILE 注入。 */
-const CA_BUNDLE = path.join(__dirname, 'ca-bundle.crt');
-function ensureCaBundle() {
-  try {
-    if (!fs.existsSync(CA_BUNDLE)) {
-      const certs = require('tls').rootCertificates;   // Node >= 12.3
-      if (certs && certs.length) {
-        fs.writeFileSync(CA_BUNDLE, certs.join('\n') + '\n');
-        console.log('[argo] CA 证书包已从 Node 内置根导出 (' + certs.length + ' 个根) -> ' + CA_BUNDLE);
-        return CA_BUNDLE;
-      }
-      console.log('[argo] Node 无内置根证书, 尝试下载 Mozilla CA 包');
-      return '';   // 由 startArgo 异步兜底下载
-    }
-    return CA_BUNDLE;
-  } catch (e) { console.log('[argo] CA 导出失败: ' + e.message); return ''; }
-}
-function downloadCaBundle(cb) {
-  downloadFrom('https://curl.se/ca/cacert.pem', CA_BUNDLE, function (err) {
-    if (err) { console.log('[argo] CA 包下载失败: ' + err.message); cb(''); return; }
-    console.log('[argo] Mozilla CA 包已下载 -> ' + CA_BUNDLE);
-    cb(CA_BUNDLE);
-  });
+function listBackups() {
+    try {
+        if (!fs.existsSync(BACKUP_DIR)) return [];
+        return fs.readdirSync(BACKUP_DIR)
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
+            .map(function(f) {
+                var fp = path.join(BACKUP_DIR, f);
+                var stat = fs.statSync(fp);
+                return { name: f, size: stat.size, created: stat.mtime.toISOString(), path: fp };
+            })
+            .sort(function(a, b) { return new Date(b.created) - new Date(a.created) });
+    } catch (e) { return []; }
 }
 
-/* ---------------- Argo 隧道管理 ---------------- */
-let argoProc = null;
-let argoDomain = '';
-let argoState = 'starting';     // starting | online | failed
-let argoSince = 0;              // 上线时间
-let argoTries = 0;              // 当前连续失败次数
-let argoWaiter = null;          // 域名轮询定时器
+// ============================================================================
+// Express App Setup
+// ============================================================================
 
-function tailLog(n) {
-  try {
-    const t = fs.readFileSync(BOOT_LOG, 'utf8');
-    return t.length > 4000 ? t.slice(-4000) : t;
-  } catch (e) { return ''; }
-}
-function waitDomain(timeoutMs, cb) {
-  const deadline = Date.now() + timeoutMs;
-  const re = /https?:\/\/([a-z0-9-]+\.trycloudflare\.com)\/?/i;
-  const tick = function () {
-    const m = tailLog(999).match(re);
-    if (m) { cb(null, m[1].toLowerCase()); return; }
-    if (Date.now() > deadline) { cb(new Error('等待隧道域名超时')); return; }
-    argoWaiter = setTimeout(tick, 1000);
-  };
-  tick();
-}
-function spawnArgo() {
-  try { fs.unlinkSync(BOOT_LOG); } catch (e) {}
-  const args = ['tunnel', '--edge-ip-version', 'auto', '--no-autoupdate',
-    '--protocol', 'http2', '--logfile', BOOT_LOG, '--loglevel', 'info',
-    '--url', 'http://127.0.0.1:' + ARGO_PORT];
-  const env = Object.assign({}, process.env);
-  const ca = ensureCaBundle();
-  if (ca) { env.SSL_CERT_FILE = ca; }
-  const p = spawn(ARGO_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'], env: env });
-  argoProc = p;
-  argoState = 'starting';
-  console.log('[argo] cloudflared 已启动 pid=' + p.pid + ' (protocol http2 -> 127.0.0.1:' + ARGO_PORT + ')');
-  p.stdout.on('data', function (d) { process.stdout.write('[argo] ' + d); });
-  p.stderr.on('data', function (d) { process.stdout.write('[argo] ' + d); });
-  p.on('exit', function (code) {
-    argoProc = null;
-    clearTimeout(argoWaiter);
-    if (argoState === 'online') {
-      argoDomain = ''; argoState = 'starting'; argoTries = 0;
-      console.log('[argo] 隧道进程退出 code=' + code + ', 5s 后重建 (域名会变化, 链接自动刷新)');
-      setTimeout(spawnArgo, 5000);
+var app = express();
+var loginAttempts = new Map();
+var requestCounts = new Map();
+
+app.use(express.json({ limit: "10mb" }));
+app.use(express.urlencoded({ extended: true }));
+app.use(session({
+    secret: SESSION_SECRET,
+    resave: false,
+    saveUninitialized: false,
+    cookie: { secure: false, maxAge: SESSION_TIMEOUT, httpOnly: true },
+    name: "sid"
+}));
+
+// Security headers
+app.use(function(req, res, next) {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("X-XSS-Protection", "1; mode=block");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.removeHeader("X-Powered-By");
+    next();
+});
+
+// Request rate limiting - 300 requests per 60s per IP
+var RATE_LIMIT_WINDOW = 60 * 1000;
+var RATE_LIMIT_MAX = 300;
+app.use(function(req, res, next) {
+    var ip = req.ip || req.connection.remoteAddress;
+    var now = Date.now();
+    var rec = requestCounts.get(ip);
+    if (!rec || now - rec.start > RATE_LIMIT_WINDOW) {
+        rec = { start: now, count: 1 };
+        requestCounts.set(ip, rec);
     } else {
-      argoTries++;
-      console.log('[argo] 启动失败 (' + argoTries + '/3) code=' + code + ', 日志尾部:\n' + tailLog(600));
-      if (argoTries < 3) setTimeout(spawnArgo, 4000);
-      else {
-        argoState = 'failed';
-        console.log('[argo] 连续 3 次失败, 60s 后继续重试');
-        setTimeout(function () { argoTries = 0; spawnArgo(); }, 60000);
-      }
+        rec.count++;
     }
-  });
-  waitDomain(45000, function (err, domain) {
-    if (err) {
-      console.log('[argo] 未在 45s 内获得隧道域名, 杀掉进程重试');
-      try { p.kill('SIGKILL'); } catch (e2) {}
-      return;
+    if (rec.count > RATE_LIMIT_MAX) {
+        return res.status(429).json({ success: false, message: "Too many requests" });
     }
-    argoDomain = domain;
-    argoState = 'online';
-    argoSince = Date.now();
-    argoTries = 0;
-    console.log('[argo] 临时隧道上线: https://' + domain + ' -> 127.0.0.1:' + ARGO_PORT);
-  });
-}
-function startArgo() {
-  const afterBinary = function () {
-    // 确保 CA 包就绪 (极简容器缺系统 CA, Go 程序需要)
-    if (fs.existsSync(CA_BUNDLE)) { spawnArgo(); return; }
-    try {
-      const certs = require('tls').rootCertificates;
-      if (certs && certs.length) { fs.writeFileSync(CA_BUNDLE, certs.join('\n') + '\n'); console.log('[argo] CA 证书包已导出 (' + certs.length + ' 个根)'); spawnArgo(); return; }
-    } catch (e) { /* 老版本 Node 无 rootCertificates */ }
-    console.log('[argo] Node 无内置根证书, 下载 Mozilla CA 包兜底');
-    downloadCaBundle(function (ca) { spawnArgo(); });
-  };
-  if (fs.existsSync(ARGO_BIN)) {
-    try { fs.chmodSync(ARGO_BIN, 0o755); } catch (e) {}
-    if (!isElf(ARGO_BIN)) { console.log('[argo] 本地二进制无效, 重新下载'); try { fs.unlinkSync(ARGO_BIN); } catch (e2) {} }
-    else { afterBinary(); return; }
-  }
-  console.log('[argo] cloudflared 二进制不存在, 开始自动下载');
-  downloadArgo(function (err) {
-    if (err) {
-      argoState = 'failed';
-      console.log('[argo] cloudflared 下载失败: ' + err.message + ', 60s 后重试');
-      setTimeout(startArgo, 60000);
-      return;
+    if (requestCounts.size > 1000) {
+        requestCounts.forEach(function (v, k) {
+            if (now - v.start > RATE_LIMIT_WINDOW) requestCounts.delete(k);
+        });
     }
-    afterBinary();
-  });
+    next();
+});
+
+// Auth middleware disabled — open access mode.
+
+function escHtml(s) {
+    if (!s) return "";
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-/* ---------------- 节点链接生成 ---------------- */
-function buildLinks(argoDomain, uuid, fallbackHost) {
-  const host = argoDomain || fallbackHost || '';
-  if (!host) return null;
-  const nameV = NODE_NAME + '-VLESS';
-  const nameM = NODE_NAME + '-VMESS';
-  const nameT = NODE_NAME + '-TROJAN';
-  const vless = 'vless://' + uuid + '@' + host + ':443?encryption=none&security=tls&sni=' + host
-    + '&fp=chrome&type=ws&host=' + host + '&path=' + encodeURIComponent(PATH_VLESS + '?ed=2560') + '#' + nameV;
-  const vmessJson = JSON.stringify({
-    v: '2', ps: nameM, add: host, port: '443', id: uuid, aid: '0', scy: 'auto',
-    net: 'ws', type: 'none', host: host, path: PATH_VMESS + '?ed=2560', tls: 'tls', sni: host, fp: 'chrome'
-  });
-  const vmess = 'vmess://' + Buffer.from(vmessJson, 'utf8').toString('base64');
-  const trojan = 'trojan://' + uuid + '@' + host + ':443?security=tls&sni=' + host
-    + '&fp=chrome&type=ws&host=' + host + '&path=' + encodeURIComponent(PATH_TROJAN + '?ed=2560') + '#' + nameT;
-  const links = [vless, vmess, trojan];
-  if (CFIP) {
-    const cf = CFIP;
-    links.push('vless://' + uuid + '@' + cf + ':443?encryption=none&security=tls&sni=' + host
-      + '&fp=chrome&type=ws&host=' + host + '&path=' + encodeURIComponent(PATH_VLESS + '?ed=2560') + '#' + nameV + '-CF');
-  }
-  return links;
-}
+// ============================================================================
+// Auth Routes
+// ============================================================================
 
-/* ---------------- 工具 ---------------- */
-function publicHost(req) {
-  const xf = req.headers['x-forwarded-host'];
-  return ((xf && String(xf).split(',')[0].trim()) || req.headers.host || '').toLowerCase();
-}
-function isLocalHost(h) {
-  return /^localhost/.test(h) || /^127\./.test(h) || /^0\.0\.0\.0/.test(h) || /^10\./.test(h) || /^192\.168\./.test(h);
-}
-function subUrlFor(host) {
-  const local = isLocalHost(host) || host.indexOf(':') >= 0;
-  return (local ? 'http://' : 'https://') + host + '/sub';
-}
-function probeTcp(name, host, port, timeoutMs, cb) {
-  const t0 = Date.now();
-  const s = net.connect({ host: host, port: port });
-  const done = function (ok, err) { try { s.destroy(); } catch (e) {} cb(name, ok ? (Date.now() - t0) + 'ms' : ('FAIL ' + (err || 'timeout'))); };
-  s.setTimeout(timeoutMs, function () { done(false); });
-  s.on('connect', function () { done(true); });
-  s.on('error', function (e) { done(false, e.message); });
-}
-function checkOutbound(cb) {
-  const results = [];
-  const done = function () {
-    if (results.length < 4) return;
-    const okc = results.filter(function (r) { return r.indexOf('FAIL') < 0; }).length;
-    cb(okc > 0, results.join(' | '));
-  };
-  probeTcp('1.1.1.1:80', '1.1.1.1', 80, 4000, function (n, r) { results.push(n + '=' + r); done(); });
-  probeTcp('1.1.1.1:443', '1.1.1.1', 443, 4000, function (n, r) { results.push(n + '=' + r); done(); });
-  probeTcp('cf-edge:7844', 'region1.argotunnel.com', 7844, 5000, function (n, r) { results.push(n + '=' + r); done(); });
-  probeTcp('github:443', 'api.github.com', 443, 5000, function (n, r) { results.push(n + '=' + r); done(); });
-}
-function sendJson(res, code, obj) {
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
-  res.end(JSON.stringify(obj));
-}
+app.post("/api/auth/login", function(req, res) {
+    var password = req.body.password;
+    var clientIp = req.ip || req.connection.remoteAddress;
+    var attempts = loginAttempts.get(clientIp) || { count: 0, timestamp: Date.now() };
 
-/* ---------------- 网页面板 ---------------- */
-const PANEL_HTML = [
-'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
-'<meta name="viewport" content="width=device-width,initial-scale=1">',
-'<title>Argo 临时隧道节点面板</title>',
-'<style>',
-':root{--bg:#0b0f14;--card:#121821;--line:#1f2937;--tx:#e5e7eb;--sub:#9ca3af;--acc:#34d399;--warn:#fbbf24}',
-'*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}',
-'.wrap{max-width:880px;margin:0 auto;padding:24px 16px 48px}',
-'h1{font-size:22px;margin:8px 0 4px}',
-'.tag{display:inline-block;font-size:12px;border:1px solid rgba(52,211,153,.4);background:rgba(52,211,153,.08);color:var(--acc);padding:2px 10px;border-radius:999px;vertical-align:middle}',
-'.tag.warn{color:var(--warn);border-color:rgba(251,191,36,.4);background:rgba(251,191,36,.08)}',
-'.desc{color:var(--sub);margin:0 0 6px}',
-'.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-top:16px}',
-'.row{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px dashed var(--line);flex-wrap:wrap}',
-'.row:last-child{border-bottom:0}',
-'.k{color:var(--sub);flex:0 0 auto}',
-'.v{font-family:ui-monospace,Consolas,monospace;word-break:break-all;text-align:right}',
-'.btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}',
-'button{background:var(--acc);color:#04231a;border:0;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer}',
-'button:hover{filter:brightness(1.1)}',
-'button.ghost{background:transparent;color:var(--tx);border:1px solid var(--line)}',
-'button.danger{background:transparent;color:var(--warn);border:1px solid rgba(251,191,36,.4)}',
-'textarea{width:100%;background:#0d131b;color:var(--tx);border:1px solid var(--line);border-radius:10px;padding:10px;font:12px ui-monospace,Consolas,monospace;height:110px;margin-top:10px;resize:vertical}',
-'ol{color:var(--sub);padding-left:20px;margin:8px 0 0}ol li{margin:5px 0}',
-'b.w{color:var(--tx)}',
-'#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#059669;color:#fff;padding:8px 18px;border-radius:999px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:9}',
-'</style></head><body><div class="wrap">',
-'<h1>Argo 临时隧道节点面板 <span class="tag" id="state">启动中</span></h1>',
-'<p class="desc">VLESS / VMess / Trojan + WS · 经 Cloudflare Argo 隧道 · 服务器主动外连, 免平台入口限制</p>',
-'<div class="card">',
-'  <b class="w">隧道状态</b>',
-'  <div class="row"><span class="k">临时隧道域名</span><span class="v" id="argo">获取中...</span></div>',
-'  <div class="row"><span class="k">隧道上线于</span><span class="v" id="argoUp">-</span></div>',
-'  <div class="row"><span class="k">本地链路</span><span class="v">cloudflared -> xray(8001 分流 vless/vmess/trojan)</span></div>',
-'</div>',
-'<div class="card">',
-'  <div class="row"><span class="k">UUID</span><span class="v" id="uuid">-</span></div>',
-'  <div class="row"><span class="k">节点地址</span><span class="v" id="host">-</span></div>',
-'  <div class="row"><span class="k">端口 / 传输</span><span class="v">443 (TLS) · WebSocket</span></div>',
-'  <div class="row"><span class="k">路径</span><span class="v">/vless-argo · /vmess-argo · /trojan-argo</span></div>',
-'  <div class="btns">',
-'    <button id="b1">复制 VLESS</button>',
-'    <button id="b1b">复制 VMess</button>',
-'    <button id="b1c">复制 Trojan</button>',
-'    <button id="b2" class="ghost">复制订阅地址</button>',
-'    <button id="b3" class="ghost">复制订阅内容</button>',
-'    <button id="b4" class="danger">重置 UUID</button>',
-'  </div>',
-'  <textarea id="box" readonly spellcheck="false" placeholder="节点链接显示在这里"></textarea>',
-'</div>',
-'<div class="card">',
-'  <b class="w">使用方法（客户端导入）</b>',
-'  <ol>',
-'    <li><b>方式一 · 订阅导入（推荐）</b>：v2rayNG / NekoBox / Hiddify / Shadowrocket / Clash.Meta → 添加订阅 → 粘贴订阅地址 → 更新</li>',
-'    <li><b>方式二 · 节点链接</b>：复制单个链接 → 客户端"从剪贴板导入"</li>',
-'    <li>临时隧道域名每次重启会变（临时隧道特性），失效后回到本页复制最新链接或更新订阅即可</li>',
-'    <li>隧道走 Cloudflare 边缘，与托管平台的入口代理无关，公网可正常代理</li>',
-'  </ol>',
-'</div>',
-'<div class="card">',
-'  <b class="w">运行状态</b>',
-'  <div class="row"><span class="k">本页已运行</span><span class="v" id="up">-</span></div>',
-'  <div class="row"><span class="k">出站网络</span><span class="v" id="out">-</span></div>',
-'  <div class="btns"><button id="b5" class="ghost">检测出站网络</button></div>',
-'</div>',
-'<div id="toast"></div>',
-'<script>',
-'var $ = function (id) { return document.getElementById(id); };',
-'var INFO = null;',
-'function toast(msg) { var t = $("toast"); t.textContent = msg; t.style.opacity = 1; clearTimeout(t._h); t._h = setTimeout(function () { t.style.opacity = 0; }, 1600); }',
-'function copyText(txt, label) {',
-'  if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(txt).then(function () { toast(label + " 已复制"); }, function () { fallback(txt, label); }); }',
-'  else { fallback(txt, label); }',
-'}',
-'function fallback(txt, label) { var b = $("box"); b.value = txt; b.select(); try { document.execCommand("copy"); toast(label + " 已复制"); } catch (e) { toast("复制失败, 请手动选择文本"); } }',
-'function fmtUp(sec) { var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60; return (d ? d + "天 " : "") + h + ":" + (m < 10 ? "0" + m : m) + ":" + (s < 10 ? "0" + s : s); }',
-'function load() {',
-'  fetch("/api/info").then(function (r) { return r.json(); }).then(function (j) {',
-'    INFO = j;',
-'    $("uuid").textContent = j.uuid; $("host").textContent = j.argoDomain || "-";',
-'    $("box").value = (j.links && j.links.length) ? j.links.join("\\n") : "隧道尚未就绪, 自动重试中...";',
-'    var st = $("state");',
-'    if (j.argoState === "online") { st.textContent = "隧道在线"; st.className = "tag"; $("argo").textContent = j.argoDomain; $("argoUp").textContent = fmtUp(j.argoUptimeSec) + " 前"; }',
-'    else if (j.argoState === "failed") { st.textContent = "隧道不可用, 已切换直连模式"; st.className = "tag warn"; $("argo").textContent = "-"; $("argoUp").textContent = "-"; }',
-'    else { st.textContent = "隧道建立中..."; st.className = "tag warn"; $("argo").textContent = "获取中..."; $("argoUp").textContent = "-"; }',
-'    $("up").textContent = fmtUp(j.uptimeSec);',
-'  }).catch(function () { $("state").textContent = "加载失败"; $("state").className = "tag warn"; });',
-'}',
-'$("b1").onclick = function () { if (INFO && INFO.links) copyText(INFO.links[0] || "", "VLESS 链接"); };',
-'$("b1b").onclick = function () { if (INFO && INFO.links) copyText(INFO.links[1] || "", "VMess 链接"); };',
-'$("b1c").onclick = function () { if (INFO && INFO.links) copyText(INFO.links[2] || "", "Trojan 链接"); };',
-'$("b2").onclick = function () { if (INFO) copyText(INFO.subUrl, "订阅地址"); };',
-'$("b3").onclick = function () { fetch("/sub").then(function (r) { return r.text(); }).then(function (t) { $("box").value = t; copyText(t, "订阅内容(base64)"); }); };',
-'$("b4").onclick = function () { if (!confirm("确定重置 UUID? 旧节点链接/订阅将立即失效, 需重新复制。")) return;',
-'  fetch("/api/reset", { method: "POST" }).then(function () { toast("UUID 已重置"); load(); }); };',
-'$("b5").onclick = function () { $("out").textContent = "检测中..."; fetch("/api/check").then(function (r) { return r.json(); }).then(function (j) { $("out").textContent = (j.ok ? "[OK] " : "[FAIL] ") + j.msg; }); };',
-'setInterval(load, 10000); load();',
-'</script></div></body></html>'
-].join('\n');
-
-/* ---------------- HTTP 服务 ---------------- */
-const startedAt = Date.now();
-const server = http.createServer(function (req, res) {
-  let u;
-  try { u = new URL(req.url, 'http://x'); } catch (e) { res.writeHead(400); res.end(); return; }
-  const p = u.pathname;
-  if (p === '/healthz') {
-    sendJson(res, 200, { ok: true, uptimeSec: Math.floor((Date.now() - startedAt) / 1000) });
-    return;
-  }
-  if (p === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(PANEL_HTML);
-    return;
-  }
-  if (p === '/sub') {
-    const links = buildLinks(argoDomain, config.uuid, publicHost(req));
-    const body = links ? links.join('\n') + '\n' : '';
-    if (!links) {
-      res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
-      res.end('Argo tunnel not ready, please retry later.');
-      return;
+    if (Date.now() - attempts.timestamp > LOCKOUT_DURATION) {
+        loginAttempts.delete(clientIp);
+    } else if (attempts.count >= MAX_LOGIN_ATTEMPTS) {
+        var remaining = Math.ceil((LOCKOUT_DURATION - (Date.now() - attempts.timestamp)) / 60000);
+        logActivity("login_locked", clientIp + " attempts=" + attempts.count);
+        return res.status(429).json({ success: false, message: "Too many attempts. Try again in " + remaining + " min." });
     }
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
-    res.end(u.searchParams.get('plain') === '1' ? body : Buffer.from(body, 'utf8').toString('base64'));
-    return;
-  }
-  if (p === '/api/info') {
-    const host = publicHost(req);
-    sendJson(res, 200, {
-      name: NODE_NAME,
-      host: host,
-      uuid: config.uuid,
-      argoDomain: argoDomain || '',
-      argoState: argoState,
-      argoUptimeSec: argoSince ? Math.floor((Date.now() - argoSince) / 1000) : 0,
-      links: buildLinks(argoDomain, config.uuid, host),
-      subUrl: subUrlFor(host),
-      uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-      configFile: config.__file || '(memory)',
-      arch: ARG_ARCH
+
+    if (password === PANEL_PASSWORD) {
+        req.session.authenticated = true;
+        req.session.loginTime = Date.now();
+        loginAttempts.delete(clientIp);
+        logActivity("login_success", clientIp);
+        res.json({ success: true });
+    } else {
+        attempts.count++;
+        attempts.timestamp = Date.now();
+        loginAttempts.set(clientIp, attempts);
+        logActivity("login_failed", clientIp + " attempts=" + attempts.count);
+        res.status(401).json({ success: false, message: "Invalid password. Attempts left: " + (MAX_LOGIN_ATTEMPTS - attempts.count) });
+    }
+});
+
+app.post("/api/auth/logout", function(req, res) {
+    logActivity("logout", req.ip);
+    req.session.destroy(function() { res.json({ success: true }); });
+});
+
+app.get("/api/auth/status", function(req, res) {
+    res.json({ authenticated: !!(req.session && req.session.authenticated), version: APP_VERSION });
+});
+
+// ============================================================================
+// Entry CRUD
+// ============================================================================
+
+app.get("/api/entries", function(req, res) {
+    var data = loadData();
+    var entries = data.entries.slice();
+    var sort = req.query.sort || "newest";
+    var mood = req.query.mood;
+    var category = req.query.category;
+    var search = req.query.q;
+    var limit = parseInt(req.query.limit) || 0;
+    var offset = parseInt(req.query.offset) || 0;
+
+    if (mood) entries = entries.filter(function(e) { return e.mood === mood; });
+    if (category) entries = entries.filter(function(e) { return e.category === category; });
+    if (search) {
+        var q = search.toLowerCase();
+        entries = entries.filter(function(e) {
+            return e.title.toLowerCase().indexOf(q) !== -1 || e.content.toLowerCase().indexOf(q) !== -1 ||
+                (e.tags || []).some(function(t) { return t.toLowerCase().indexOf(q) !== -1; });
+        });
+    }
+
+    if (sort === "oldest") entries.sort(function(a, b) { return new Date(a.createdAt) - new Date(b.createdAt); });
+    else if (sort === "title") entries.sort(function(a, b) { return a.title.localeCompare(b.title); });
+    else if (sort === "mood") entries.sort(function(a, b) { return (a.mood || "").localeCompare(b.mood || ""); });
+    else entries.sort(function(a, b) { return new Date(b.createdAt) - new Date(a.createdAt); });
+
+    var total = entries.length;
+    if (offset > 0) entries = entries.slice(offset);
+    if (limit > 0) entries = entries.slice(0, limit);
+
+    res.json({ success: true, entries: entries, total: total });
+});
+
+app.post("/api/entries", function(req, res) {
+    var data = loadData();
+    var title = sanitizeString(req.body.title, 200);
+    var content = sanitizeString(req.body.content, 50000);
+    var mood = VALID_MOODS.indexOf(req.body.mood) !== -1 ? req.body.mood : "neutral";
+    var tags = sanitizeTags(req.body.tags);
+    var category = sanitizeString(req.body.category, 50) || "Personal";
+    var isPinned = !!req.body.pinned;
+
+    if (!title || !content) return res.status(400).json({ success: false, message: "Title and content required" });
+    if (content.length > MAX_ENTRY_SIZE) return res.status(413).json({ success: false, message: "Content too large" });
+
+    var entry = {
+        id: data.nextId++,
+        title: title,
+        content: content,
+        mood: mood,
+        tags: tags,
+        category: category,
+        pinned: isPinned,
+        wordCount: content.split(/\s+/).filter(Boolean).length,
+        charCount: content.length,
+        readingTime: Math.max(1, Math.ceil(content.split(/\s+/).filter(Boolean).length / 200)),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+    };
+    data.entries.push(entry);
+    saveData(data);
+    logActivity("entry_created", "id=" + entry.id + " title=" + title);
+    res.json({ success: true, entry: entry });
+});
+
+app.put("/api/entries/:id", function(req, res) {
+    var data = loadData();
+    var id = parseInt(req.params.id);
+    var entry = data.entries.find(function(e) { return e.id === id; });
+    if (!entry) return res.status(404).json({ success: false, message: "Entry not found" });
+
+    if (req.body.title !== undefined) entry.title = sanitizeString(req.body.title, 200);
+    if (req.body.content !== undefined) {
+        entry.content = sanitizeString(req.body.content, 50000);
+        entry.wordCount = entry.content.split(/\s+/).filter(Boolean).length;
+        entry.charCount = entry.content.length;
+        entry.readingTime = Math.max(1, Math.ceil(entry.wordCount / 200));
+    }
+    if (req.body.mood !== undefined && VALID_MOODS.indexOf(req.body.mood) !== -1) entry.mood = req.body.mood;
+    if (req.body.tags !== undefined) entry.tags = sanitizeTags(req.body.tags);
+    if (req.body.category !== undefined) entry.category = sanitizeString(req.body.category, 50) || "Personal";
+    if (req.body.pinned !== undefined) entry.pinned = !!req.body.pinned;
+    entry.updatedAt = new Date().toISOString();
+
+    saveData(data);
+    logActivity("entry_updated", "id=" + id);
+    res.json({ success: true, entry: entry });
+});
+
+app.delete("/api/entries/:id", function(req, res) {
+    var data = loadData();
+    var id = parseInt(req.params.id);
+    var idx = data.entries.findIndex(function(e) { return e.id === id; });
+    if (idx === -1) return res.status(404).json({ success: false, message: "Entry not found" });
+
+    var deleted = data.entries.splice(idx, 1)[0];
+    deleted.deletedAt = new Date().toISOString();
+    if (!data.trash) data.trash = [];
+    data.trash.push(deleted);
+    if (data.trash.length > 50) data.trash = data.trash.slice(-50);
+
+    saveData(data);
+    logActivity("entry_deleted", "id=" + id + " title=" + deleted.title);
+    res.json({ success: true });
+});
+
+app.post("/api/entries/:id/pin", function(req, res) {
+    var data = loadData();
+    var id = parseInt(req.params.id);
+    var entry = data.entries.find(function(e) { return e.id === id; });
+    if (!entry) return res.status(404).json({ success: false, message: "Entry not found" });
+    entry.pinned = !entry.pinned;
+    entry.updatedAt = new Date().toISOString();
+    saveData(data);
+    logActivity("entry_pinned", "id=" + id + " pinned=" + entry.pinned);
+    res.json({ success: true, pinned: entry.pinned });
+});
+
+// ============================================================================
+// Bookmarks
+// ============================================================================
+
+app.get("/api/bookmarks", function(req, res) {
+    var data = loadData();
+    var bookmarked = data.entries.filter(function(e) {
+        return (data.bookmarks || []).indexOf(e.id) !== -1;
+    }).sort(function(a, b) { return new Date(b.updatedAt) - new Date(a.updatedAt); });
+    res.json({ success: true, bookmarks: bookmarked });
+});
+
+app.post("/api/bookmarks/:id", function(req, res) {
+    var data = loadData();
+    var id = parseInt(req.params.id);
+    var entry = data.entries.find(function(e) { return e.id === id; });
+    if (!entry) return res.status(404).json({ success: false, message: "Entry not found" });
+    if (!data.bookmarks) data.bookmarks = [];
+    var bIdx = data.bookmarks.indexOf(id);
+    if (bIdx === -1) { data.bookmarks.push(id); } else { data.bookmarks.splice(bIdx, 1); }
+    saveData(data);
+    res.json({ success: true, bookmarked: bIdx === -1 });
+});
+
+// ============================================================================
+// Categories
+// ============================================================================
+
+app.get("/api/categories", function(req, res) {
+    var data = loadData();
+    res.json({ success: true, categories: data.categories || [] });
+});
+
+app.post("/api/categories", function(req, res) {
+    var data = loadData();
+    var name = sanitizeString(req.body.name, 50);
+    if (!name) return res.status(400).json({ success: false, message: "Category name required" });
+    if (!data.categories) data.categories = [];
+    if (data.categories.indexOf(name) !== -1) return res.status(409).json({ success: false, message: "Category exists" });
+    data.categories.push(name);
+    saveData(data);
+    logActivity("category_created", name);
+    res.json({ success: true, categories: data.categories });
+});
+
+app.delete("/api/categories/:name", function(req, res) {
+    var data = loadData();
+    var name = req.params.name;
+    if (!data.categories) data.categories = [];
+    var idx = data.categories.indexOf(name);
+    if (idx === -1) return res.status(404).json({ success: false, message: "Category not found" });
+    data.categories.splice(idx, 1);
+    saveData(data);
+    logActivity("category_deleted", name);
+    res.json({ success: true, categories: data.categories });
+});
+
+// ============================================================================
+// Trash
+// ============================================================================
+
+app.get("/api/trash", function(req, res) {
+    var data = loadData();
+    res.json({ success: true, items: data.trash || [] });
+});
+
+app.post("/api/trash/:id/restore", function(req, res) {
+    var data = loadData();
+    var id = parseInt(req.params.id);
+    if (!data.trash) data.trash = [];
+    var idx = data.trash.findIndex(function(e) { return e.id === id; });
+    if (idx === -1) return res.status(404).json({ success: false, message: "Not in trash" });
+    var entry = data.trash.splice(idx, 1)[0];
+    delete entry.deletedAt;
+    entry.updatedAt = new Date().toISOString();
+    data.entries.push(entry);
+    saveData(data);
+    logActivity("entry_restored", "id=" + id);
+    res.json({ success: true, entry: entry });
+});
+
+app.delete("/api/trash/:id", function(req, res) {
+    var data = loadData();
+    var id = parseInt(req.params.id);
+    if (!data.trash) data.trash = [];
+    var idx = data.trash.findIndex(function(e) { return e.id === id; });
+    if (idx === -1) return res.status(404).json({ success: false, message: "Not in trash" });
+    data.trash.splice(idx, 1);
+    saveData(data);
+    res.json({ success: true });
+});
+
+app.delete("/api/trash", function(req, res) {
+    var data = loadData();
+    data.trash = [];
+    saveData(data);
+    logActivity("trash_emptied");
+    res.json({ success: true });
+});
+
+// ============================================================================
+// Statistics
+// ============================================================================
+
+app.get("/api/stats", function(req, res) {
+    var data = loadData();
+    var entries = data.entries;
+    var totalWords = entries.reduce(function(s, e) { return s + (e.wordCount || 0); }, 0);
+    var totalChars = entries.reduce(function(s, e) { return s + (e.charCount || 0); }, 0);
+    var moodCounts = {};
+    entries.forEach(function(e) { moodCounts[e.mood] = (moodCounts[e.mood] || 0) + 1; });
+    var tagCounts = {};
+    entries.forEach(function(e) { (e.tags || []).forEach(function(t) { tagCounts[t] = (tagCounts[t] || 0) + 1; }); });
+    var categoryCounts = {};
+    entries.forEach(function(e) { categoryCounts[e.category || "Personal"] = (categoryCounts[e.category || "Personal"] || 0) + 1; });
+    var dates = entries.map(function(e) { return e.createdAt.substring(0, 10); }).sort();
+    var streak = 0;
+    if (dates.length > 0) {
+        var today = new Date().toISOString().substring(0, 10);
+        var d = new Date(today);
+        while (dates.indexOf(d.toISOString().substring(0, 10)) !== -1) {
+            streak++;
+            d.setDate(d.getDate() - 1);
+        }
+    }
+    var avgWordsPerEntry = entries.length > 0 ? Math.round(totalWords / entries.length) : 0;
+    var longestEntry = entries.reduce(function(max, e) { return (e.wordCount || 0) > (max.wordCount || 0) ? e : max; }, { wordCount: 0 });
+    var thisMonth = new Date().toISOString().substring(0, 7);
+    var monthEntries = entries.filter(function(e) { return e.createdAt.substring(0, 7) === thisMonth; }).length;
+
+    res.json({
+        success: true,
+        totalEntries: entries.length,
+        totalWords: totalWords,
+        totalChars: totalChars,
+        avgWordsPerEntry: avgWordsPerEntry,
+        longestEntry: { id: longestEntry.id, title: longestEntry.title, wordCount: longestEntry.wordCount },
+        monthEntries: monthEntries,
+        streak: streak,
+        moodCounts: moodCounts,
+        tagCounts: tagCounts,
+        categoryCounts: categoryCounts,
+        bookmarkCount: (data.bookmarks || []).length,
+        trashCount: (data.trash || []).length
     });
-    return;
-  }
-  if (p === '/api/check') {
-    checkOutbound(function (ok, msg) { sendJson(res, 200, { ok: ok, msg: msg }); });
-    return;
-  }
-  if (p === '/api/boot') {
-    sendJson(res, 200, { ok: true, tail: tailLog(3000) });
-    return;
-  }
-  if (p === '/api/reset') {
-    if (req.method !== 'POST') { sendJson(res, 405, { ok: false, msg: 'method not allowed' }); return; }
-    if (req.headers.origin) {
-      try {
-        const oh = new URL(req.headers.origin).host;
-        if (oh !== publicHost(req)) { sendJson(res, 403, { ok: false, msg: 'cross origin rejected' }); return; }
-      } catch (e) { /* ignore */ }
+});
+
+app.get("/api/stats/calendar", function(req, res) {
+    var data = loadData();
+    var year = parseInt(req.query.year) || new Date().getFullYear();
+    var month = parseInt(req.query.month) || (new Date().getMonth() + 1);
+    var prefix = year + "-" + (month < 10 ? "0" + month : month);
+    var days = {};
+    data.entries.forEach(function(e) {
+        if (e.createdAt.substring(0, 7) === prefix) {
+            var day = e.createdAt.substring(0, 10);
+            if (!days[day]) days[day] = { count: 0, moods: [], words: 0 };
+            days[day].count++;
+            days[day].moods.push(e.mood);
+            days[day].words += (e.wordCount || 0);
+        }
+    });
+    res.json({ success: true, year: year, month: month, days: days });
+});
+
+// ============================================================================
+// Settings
+// ============================================================================
+
+app.get("/api/settings", function(req, res) {
+    var data = loadData();
+    res.json({ success: true, settings: data.settings || { theme: DEFAULT_THEME, fontSize: 14, autoSave: true } });
+});
+
+app.put("/api/settings", function(req, res) {
+    var data = loadData();
+    if (!data.settings) data.settings = {};
+    if (req.body.theme && VALID_THEMES.indexOf(req.body.theme) !== -1) data.settings.theme = req.body.theme;
+    if (req.body.fontSize && req.body.fontSize >= 12 && req.body.fontSize <= 24) data.settings.fontSize = parseInt(req.body.fontSize);
+    if (req.body.autoSave !== undefined) data.settings.autoSave = !!req.body.autoSave;
+    saveData(data);
+    logActivity("settings_updated", JSON.stringify(data.settings));
+    res.json({ success: true, settings: data.settings });
+});
+
+// ============================================================================
+// Export / Import
+// ============================================================================
+
+app.get("/api/export", function(req, res) {
+    var data = loadData();
+    var format = req.query.format || "json";
+    if (format === "json") {
+        res.setHeader("Content-Type", "application/json");
+        res.setHeader("Content-Disposition", "attachment; filename=inkwell-export-" + new Date().toISOString().substring(0, 10) + ".json");
+        res.json(data);
+    } else if (format === "txt") {
+        var lines = [];
+        lines.push("# InkWell Journal Export");
+        lines.push("# Date: " + new Date().toISOString());
+        lines.push("# Entries: " + data.entries.length);
+        lines.push("");
+        data.entries.forEach(function(e) {
+            lines.push("=== " + e.title + " ===");
+            lines.push("Date: " + e.createdAt);
+            lines.push("Mood: " + e.mood);
+            lines.push("Tags: " + (e.tags || []).join(", "));
+            lines.push("Category: " + (e.category || "Personal"));
+            lines.push("Words: " + (e.wordCount || 0));
+            lines.push("");
+            lines.push(e.content);
+            lines.push("");
+            lines.push("---");
+            lines.push("");
+        });
+        res.setHeader("Content-Type", "text/plain");
+        res.setHeader("Content-Disposition", "attachment; filename=inkwell-export-" + new Date().toISOString().substring(0, 10) + ".txt");
+        res.send(lines.join("\n"));
+    } else if (format === "csv") {
+        var csvLines = ["id,title,content,mood,tags,category,wordCount,createdAt,updatedAt"];
+        data.entries.forEach(function(e) {
+            csvLines.push([
+                e.id,
+                '"' + (e.title || "").replace(/"/g, '""') + '"',
+                '"' + (e.content || "").replace(/"/g, '""').replace(/\n/g, "\\n") + '"',
+                e.mood || "neutral",
+                '"' + (e.tags || []).join(";") + '"',
+                '"' + (e.category || "Personal") + '"',
+                e.wordCount || 0,
+                e.createdAt,
+                e.updatedAt
+            ].join(","));
+        });
+        res.setHeader("Content-Type", "text/csv");
+        res.setHeader("Content-Disposition", "attachment; filename=inkwell-export-" + new Date().toISOString().substring(0, 10) + ".csv");
+        res.send(csvLines.join("\n"));
+    } else {
+        res.status(400).json({ success: false, message: "Unsupported format. Use json, txt, or csv." });
     }
-    config.uuid = newUuid();
-    saveConfig();
-    writeXrayConfig();
-    stopXray();                      // startXray 的 exit 回调会自动重启
-    console.log('[config] UUID 已重置: ' + config.uuid + ' | xray 将自动以新 UUID 重启');
-    sendJson(res, 200, { ok: true, uuid: config.uuid });
-    return;
-  }
-  res.writeHead(302, { Location: '/' });
-  res.end();
 });
 
-server.on('upgrade', function (req, socket, head) {
-  const upstream = net.connect(ARGO_PORT, '127.0.0.1', function () {
+app.post("/api/import", function(req, res) {
+    var data = loadData();
+    var importData = req.body;
+    var count = 0;
+    if (!importData || !importData.entries || !Array.isArray(importData.entries)) {
+        return res.status(400).json({ success: false, message: "Invalid import data format" });
+    }
+    importData.entries.forEach(function(e) {
+        if (!e.title || !e.content) return;
+        var entry = {
+            id: data.nextId++,
+            title: sanitizeString(e.title, 200),
+            content: sanitizeString(e.content, 50000),
+            mood: VALID_MOODS.indexOf(e.mood) !== -1 ? e.mood : "neutral",
+            tags: sanitizeTags(e.tags),
+            category: sanitizeString(e.category, 50) || "Personal",
+            pinned: false,
+            wordCount: (e.content || "").split(/\s+/).filter(Boolean).length,
+            charCount: (e.content || "").length,
+            readingTime: Math.max(1, Math.ceil((e.content || "").split(/\s+/).filter(Boolean).length / 200)),
+            createdAt: isValidDate(e.createdAt) ? e.createdAt : new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+        };
+        data.entries.push(entry);
+        count++;
+    });
+    saveData(data);
+    logActivity("data_imported", "count=" + count);
+    res.json({ success: true, imported: count });
+});
+
+// ============================================================================
+// Backup Routes
+// ============================================================================
+
+app.post("/api/backups", function(req, res) {
+    var result = createBackup();
+    res.json(result);
+});
+
+app.get("/api/backups", function(req, res) {
+    res.json({ success: true, backups: listBackups() });
+});
+
+app.post("/api/backups/:name/restore", function(req, res) {
+    var backupPath = path.join(BACKUP_DIR, req.params.name);
+    if (!fs.existsSync(backupPath)) return res.status(404).json({ success: false, message: "Backup not found" });
+    var result = restoreBackup(backupPath);
+    res.json(result);
+});
+
+// ============================================================================
+// System Info
+// ============================================================================
+
+app.get("/api/system", function(req, res) {
+    var data = loadData();
+    var dataStat = { exists: false, size: 0 };
     try {
-      let raw = req.method + ' ' + req.url + ' HTTP/1.1\r\n';
-      for (let i = 0; i < req.rawHeaders.length; i += 2) {
-        raw += req.rawHeaders[i] + ': ' + req.rawHeaders[i + 1] + '\r\n';
-      }
-      raw += '\r\n';
-      upstream.write(raw);
-      if (head && head.length) upstream.write(head);
-    } catch (e) { try { socket.destroy(); } catch (e2) {} try { upstream.destroy(); } catch (e3) {} return; }
-  });
-  const kill = function () { try { socket.destroy(); } catch (e) {} try { upstream.destroy(); } catch (e2) {} };
-  socket.pipe(upstream);
-  upstream.pipe(socket);
-  socket.on('error', kill); upstream.on('error', kill);
-  socket.on('close', kill); upstream.on('close', kill);
+        if (fs.existsSync(DATA_FILE)) {
+            var stat = fs.statSync(DATA_FILE);
+            dataStat = { exists: true, size: stat.size, modified: stat.mtime.toISOString() };
+        }
+    } catch (e) {}
+    res.json({
+        success: true,
+        version: APP_VERSION,
+        uptime: process.uptime(),
+        nodeVersion: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        memoryUsage: Math.round(process.memoryUsage().heapUsed / 1024 / 1024) + " MB",
+        dataFile: dataStat,
+        entryCount: data.entries.length,
+        totalBackups: listBackups().length
+    });
 });
 
-server.on('clientError', function (err, socket) {
-  try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch (e) {}
+// ============================================================================
+// Pages
+// ============================================================================
+
+app.get("/", function(req, res) {
+    res.redirect("/dashboard");
 });
 
-server.listen(PORT, '0.0.0.0', function () {
-  console.log('==============================================');
-  console.log('[vpn] Argo 临时隧道节点启动 (vless/vmess/trojan + ws)');
-  console.log('[vpn] 面板端口:', PORT, '| 内部:', ARGO_PORT, '(cloudflared->xray fallbacks)');
-  console.log('[vpn] UUID:', config.uuid);
-  console.log('[vpn] 面板: /  |  订阅: /sub');
-  console.log('[vpn] 配置文件:', config.__file || '(memory)');
-  console.log('==============================================');
-  killStale();
-  startXray();
-  startArgo();
+app.get("/dashboard", function(req, res) {
+    res.send(getDashboardPage());
 });
 
-process.on('uncaughtException', function (e) { console.error('[guard] uncaught:', e && e.message); });
-process.on('unhandledRejection', function (e) { console.error('[guardR]', e && (e.message || e)); });
+// ============================================================================
+// Dashboard Page
+// ============================================================================
+
+function getDashboardPage() {
+    var lines = [];
+    lines.push('<!DOCTYPE html>');
+    lines.push('<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">');
+    lines.push('<title>InkWell</title>');
+    lines.push('<script src="https://cdn.tailwindcss.com"><\/script>');
+    lines.push('<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">');
+    lines.push('<style>');
+    lines.push('body{background:#020617;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:0;min-height:100vh}');
+    lines.push('.glass{background:rgba(15,23,42,.7);backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,.05)}');
+    lines.push('input,textarea,select{background:#0f172a!important;border:1px solid #1e293b!important;color:#fff!important;outline:none!important}');
+    lines.push('input:focus,textarea:focus{border-color:#10b981!important;box-shadow:0 0 0 2px rgba(16,185,129,.15)!important}');
+    lines.push('.btn{transition:all .15s;cursor:pointer;user-select:none}');
+    lines.push('.btn:hover{transform:translateY(-1px);filter:brightness(1.1)}');
+    lines.push('.btn:active{transform:scale(.97)}');
+    lines.push('::-webkit-scrollbar{width:5px}::-webkit-scrollbar-track{background:rgba(0,0,0,.2)}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.1);border-radius:4px}');
+    lines.push('.entry-item{transition:all .15s;cursor:pointer}.entry-item:hover{background:rgba(16,185,129,.08)}');
+    lines.push('.entry-item.active{background:rgba(16,185,129,.12);border-left:3px solid #10b981}');
+    lines.push('.mood-happy{color:#fbbf24}.mood-neutral{color:#94a3b8}.mood-sad{color:#60a5fa}.mood-excited{color:#f472b6}.mood-grateful{color:#a78bfa}.mood-anxious{color:#fb923c}.mood-calm{color:#34d399}.mood-angry{color:#f87171}');
+    lines.push('.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(4px)}');
+    lines.push('.tag{display:inline-block;font-size:10px;padding:2px 8px;border-radius:9999px;background:rgba(16,185,129,.1);color:#34d399;border:1px solid rgba(16,185,129,.2);margin:2px}');
+    lines.push('.tab{padding:8px 16px;font-size:12px;font-weight:600;cursor:pointer;border-bottom:2px solid transparent;color:#64748b;transition:all .2s}');
+    lines.push('.tab.active{color:#10b981;border-bottom-color:#10b981}');
+    lines.push('.tab:hover{color:#94a3b8}');
+    lines.push('.calendar-cell{width:32px;height:32px;display:flex;align-items:center;justify-content:center;border-radius:8px;font-size:11px;cursor:default}');
+    lines.push('.calendar-cell.has-entry{background:rgba(16,185,129,.2);color:#34d399;font-weight:700}');
+    lines.push('.calendar-cell.today{border:1px solid #10b981}');
+    lines.push('.tooltip{position:relative}.tooltip:hover::after{content:attr(data-tip);position:absolute;bottom:100%;left:50%;transform:translateX(-50%);background:#1e293b;color:#e2e8f0;padding:4px 8px;border-radius:6px;font-size:10px;white-space:nowrap;z-index:10}');
+    lines.push('</style></head><body class="flex flex-col h-screen overflow-hidden">');
+
+    // Header
+    lines.push('<header class="glass flex items-center justify-between px-5 py-3 border-b border-slate-800 shrink-0">');
+    lines.push('<div class="flex items-center gap-3">');
+    lines.push('<div class="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-cyan-500 flex items-center justify-center text-sm">\u270E</div>');
+    lines.push('<h1 class="text-lg font-black bg-gradient-to-r from-emerald-400 to-cyan-400 bg-clip-text" style="-webkit-text-fill-color:transparent">InkWell</h1>');
+    lines.push('<span class="text-[10px] text-slate-600">v' + APP_VERSION + '</span>');
+    lines.push('</div>');
+    lines.push('<div class="flex items-center gap-3">');
+    lines.push('<input id="searchInput" placeholder="Search entries..." class="rounded-xl px-3 py-1.5 text-sm w-48" oninput="searchEntries(this.value)">');
+    lines.push('<button onclick="openCompose()" class="btn bg-emerald-600 hover:bg-emerald-500 px-4 py-1.5 rounded-xl text-sm font-bold text-white"><i class="fas fa-plus mr-1"></i>New</button>');
+    lines.push('<button onclick="showStats()" class="btn bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-xl text-sm text-slate-300 tooltip" data-tip="Statistics"><i class="fas fa-chart-bar"></i></button>');
+    lines.push('<button onclick="showCalendar()" class="btn bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-xl text-sm text-slate-300 tooltip" data-tip="Calendar"><i class="fas fa-calendar"></i></button>');
+    lines.push('<button onclick="showSettings()" class="btn bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-xl text-sm text-slate-300 tooltip" data-tip="Settings"><i class="fas fa-cog"></i></button>');
+    lines.push('<button onclick="exportData()" class="btn bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-xl text-sm text-slate-300 tooltip" data-tip="Export"><i class="fas fa-download"></i></button>');
+    lines.push('<button onclick="logout()" class="btn bg-red-600 hover:bg-red-500 px-3 py-1.5 rounded-xl text-sm font-bold text-white"><i class="fas fa-sign-out-alt"></i></button>');
+    lines.push('</div></header>');
+
+    // Main layout
+    lines.push('<div class="flex flex-1 overflow-hidden">');
+
+    // Sidebar
+    lines.push('<div class="w-72 shrink-0 border-r border-slate-800 flex flex-col bg-slate-950/50">');
+    lines.push('<div class="flex border-b border-slate-800">');
+    lines.push('<div class="tab active flex-1 text-center" onclick="switchTab(\'entries\')" id="tabEntries">Entries</div>');
+    lines.push('<div class="tab flex-1 text-center" onclick="switchTab(\'bookmarks\')" id="tabBookmarks">Bookmarks</div>');
+    lines.push('<div class="tab flex-1 text-center" onclick="switchTab(\'trash\')" id="tabTrash">Trash</div>');
+    lines.push('</div>');
+    lines.push('<div id="entryList" class="flex-1 overflow-y-auto p-2 space-y-1"></div>');
+    lines.push('<div class="p-3 border-t border-slate-800">');
+    lines.push('<div id="categoryFilter" class="mb-2"></div>');
+    lines.push('<div id="tagFilter" class="flex flex-wrap gap-1"></div>');
+    lines.push('</div></div>');
+
+    // Main content
+    lines.push('<div class="flex-1 overflow-y-auto p-6">');
+    lines.push('<div id="emptyView" class="flex flex-col items-center justify-center h-full text-slate-600">');
+    lines.push('<i class="fas fa-feather-pointed text-5xl mb-4 opacity-20"></i>');
+    lines.push('<p class="text-lg font-medium">Select an entry or create a new one</p>');
+    lines.push('</div>');
+    lines.push('<div id="entryView" class="hidden max-w-3xl mx-auto"></div>');
+    lines.push('</div></div>');
+
+    // Compose Modal
+    lines.push('<div id="composeModal" class="modal-bg hidden">');
+    lines.push('<div class="glass rounded-2xl p-6 w-full max-w-2xl mx-4 shadow-2xl">');
+    lines.push('<div class="flex justify-between items-center mb-4">');
+    lines.push('<h3 id="composeTitle" class="text-lg font-bold text-white"><i class="fas fa-pen-fancy text-emerald-400 mr-2"></i>New Entry</h3>');
+    lines.push('<button onclick="closeCompose()" class="text-slate-400 hover:text-white text-xl">&times;</button>');
+    lines.push('</div>');
+    lines.push('<input id="cTitle" type="text" placeholder="Entry title..." class="w-full rounded-xl px-4 py-2.5 text-sm mb-3">');
+    lines.push('<textarea id="cContent" rows="10" placeholder="Write your thoughts..." class="w-full rounded-xl px-4 py-3 text-sm mb-3 resize-none"></textarea>');
+    lines.push('<div class="flex gap-3 mb-3">');
+    lines.push('<div class="flex-1"><label class="block text-xs text-slate-400 mb-1">Mood</label>');
+    lines.push('<select id="cMood" class="w-full rounded-xl px-3 py-2 text-sm">');
+    lines.push('<option value="happy">\u263A Happy</option><option value="neutral" selected>\u25CB Neutral</option><option value="sad">\u2639 Sad</option><option value="excited">\u2605 Excited</option><option value="grateful">\u2764 Grateful</option><option value="anxious">\u26A0 Anxious</option><option value="calm">\u2601 Calm</option><option value="angry">\u2622 Angry</option>');
+    lines.push('</select></div>');
+    lines.push('<div class="flex-1"><label class="block text-xs text-slate-400 mb-1">Category</label>');
+    lines.push('<select id="cCategory" class="w-full rounded-xl px-3 py-2 text-sm">');
+    lines.push('<option value="Personal">Personal</option><option value="Work">Work</option><option value="Travel">Travel</option><option value="Health">Health</option><option value="Ideas">Ideas</option>');
+    lines.push('</select></div>');
+    lines.push('</div>');
+    lines.push('<div class="mb-3"><label class="block text-xs text-slate-400 mb-1">Tags (comma separated)</label>');
+    lines.push('<input id="cTags" type="text" placeholder="life, thoughts..." class="w-full rounded-xl px-3 py-2 text-sm">');
+    lines.push('</div>');
+    lines.push('<input id="cEditId" type="hidden" value="">');
+    lines.push('<div class="flex gap-2">');
+    lines.push('<button onclick="saveEntry()" class="btn flex-1 bg-emerald-600 hover:bg-emerald-500 py-2.5 rounded-xl text-sm font-bold text-white"><i class="fas fa-save mr-1"></i>Save</button>');
+    lines.push('<button onclick="closeCompose()" class="btn bg-slate-700 hover:bg-slate-600 py-2.5 rounded-xl text-sm text-slate-300 px-4">Cancel</button>');
+    lines.push('</div></div></div>');
+
+    // Stats Modal
+    lines.push('<div id="statsModal" class="modal-bg hidden">');
+    lines.push('<div class="glass rounded-2xl p-6 w-full max-w-md mx-4 shadow-2xl">');
+    lines.push('<div class="flex justify-between items-center mb-4">');
+    lines.push('<h3 class="text-lg font-bold text-white"><i class="fas fa-chart-bar text-cyan-400 mr-2"></i>Journal Stats</h3>');
+    lines.push('<button onclick="document.getElementById(\'statsModal\').classList.add(\'hidden\')" class="text-slate-400 hover:text-white text-xl">&times;</button>');
+    lines.push('</div>');
+    lines.push('<div id="statsContent"></div>');
+    lines.push('</div></div>');
+
+    // Calendar Modal
+    lines.push('<div id="calendarModal" class="modal-bg hidden">');
+    lines.push('<div class="glass rounded-2xl p-6 w-full max-w-sm mx-4 shadow-2xl">');
+    lines.push('<div class="flex justify-between items-center mb-4">');
+    lines.push('<h3 class="text-lg font-bold text-white"><i class="fas fa-calendar text-emerald-400 mr-2"></i>Calendar</h3>');
+    lines.push('<button onclick="document.getElementById(\'calendarModal\').classList.add(\'hidden\')" class="text-slate-400 hover:text-white text-xl">&times;</button>');
+    lines.push('</div>');
+    lines.push('<div id="calendarContent"></div>');
+    lines.push('</div></div>');
+
+    // Settings Modal
+    lines.push('<div id="settingsModal" class="modal-bg hidden">');
+    lines.push('<div class="glass rounded-2xl p-6 w-full max-w-sm mx-4 shadow-2xl">');
+    lines.push('<div class="flex justify-between items-center mb-4">');
+    lines.push('<h3 class="text-lg font-bold text-white"><i class="fas fa-cog text-purple-400 mr-2"></i>Settings</h3>');
+    lines.push('<button onclick="document.getElementById(\'settingsModal\').classList.add(\'hidden\')" class="text-slate-400 hover:text-white text-xl">&times;</button>');
+    lines.push('</div>');
+    lines.push('<div id="settingsContent"></div>');
+    lines.push('</div></div>');
+
+    // Bottom bar
+    lines.push('<div class="fixed bottom-4 left-4 glass rounded-full px-5 py-3 flex items-center gap-5 z-50 shadow-2xl">');
+    lines.push('<div class="flex flex-col items-center"><span id="statEntries" class="text-sm font-black text-emerald-400">0</span><span class="text-[8px] font-bold text-slate-500 uppercase">Entries</span></div>');
+    lines.push('<div class="flex flex-col items-center"><span id="statWords" class="text-sm font-black text-cyan-400">0</span><span class="text-[8px] font-bold text-slate-500 uppercase">Words</span></div>');
+    lines.push('<div class="flex flex-col items-center"><span id="statStreak" class="text-sm font-black text-purple-400">0</span><span class="text-[8px] font-bold text-slate-500 uppercase">Streak</span></div>');
+    lines.push('<div class="flex flex-col items-center"><span id="statMonth" class="text-sm font-black text-amber-400">0</span><span class="text-[8px] font-bold text-slate-500 uppercase">This Month</span></div>');
+    lines.push('</div>');
+
+    // JavaScript
+    lines.push('<script>');
+    lines.push('var allEntries=[];var currentId=null;var activeTag=null;var activeCategory=null;var currentTab="entries";');
+
+    lines.push('function esc(s){if(!s)return"";return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}');
+    lines.push('function moodIcon(m){var map={happy:"\\u263A",neutral:"\\u25CB",sad:"\\u2639",excited:"\\u2605",grateful:"\\u2764",anxious:"\\u26A0",calm:"\\u2601",angry:"\\u2622"};return map[m]||"\\u25CB"}');
+    lines.push('function moodCls(m){return"mood-"+(m||"neutral")}');
+    lines.push('function fmtDate(d){if(!d)return"";var dt=new Date(d);var months=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];return months[dt.getMonth()]+" "+dt.getDate()+", "+dt.getFullYear()}');
+    lines.push('function fmtTime(d){if(!d)return"";var dt=new Date(d);var h=dt.getHours();var m=dt.getMinutes();var ampm=h>=12?"PM":"AM";h=h%12||12;return h+":"+(m<10?"0":"")+m+" "+ampm}');
+    lines.push('function fmtRelative(d){if(!d)return"";var now=Date.now();var t=new Date(d).getTime();var diff=now-t;var mins=Math.floor(diff/60000);if(mins<1)return"just now";if(mins<60)return mins+"m ago";var hrs=Math.floor(mins/60);if(hrs<24)return hrs+"h ago";var days=Math.floor(hrs/24);if(days<7)return days+"d ago";return fmtDate(d)}');
+
+    lines.push('async function api(method,url,body){var opts={method,headers:{"Content-Type":"application/json"}};if(body)opts.body=JSON.stringify(body);try{var r=await fetch(url,opts);return await r.json()}catch(e){return{success:false,message:e.message}}}');
+
+    lines.push('async function loadEntries(){var d=await api("GET","/api/entries");if(!d.success)return;allEntries=d.entries||[];renderList();updateStats();renderTags();renderCategories();}');
+
+    lines.push('function switchTab(tab){currentTab=tab;document.querySelectorAll(".tab").forEach(function(t){t.classList.remove("active")});document.getElementById("tab"+tab.charAt(0).toUpperCase()+tab.slice(1)).classList.add("active");renderList();}');
+
+    lines.push('function renderList(filter){var list=document.getElementById("entryList");var filtered=[];if(currentTab==="entries"){filtered=allEntries.slice()}else if(currentTab==="bookmarks"){filtered=allEntries.filter(function(e){return e.bookmarked})}else if(currentTab==="trash"){api("GET","/api/trash").then(function(d){if(d.success){renderTrashList(d.items||[],filter)}});return}');
+    lines.push('if(activeTag){filtered=filtered.filter(function(e){return(e.tags||[]).indexOf(activeTag)!==-1})}');
+    lines.push('if(activeCategory){filtered=filtered.filter(function(e){return e.category===activeCategory})}');
+    lines.push('if(filter){var q=filter.toLowerCase();filtered=filtered.filter(function(e){return e.title.toLowerCase().indexOf(q)!==-1||e.content.toLowerCase().indexOf(q)!==-1||(e.tags||[]).some(function(t){return t.toLowerCase().indexOf(q)!==-1})})}');
+    lines.push('var pinned=filtered.filter(function(e){return e.pinned});var unpinned=filtered.filter(function(e){return!e.pinned});filtered=pinned.concat(unpinned);');
+    lines.push('var html="";if(filtered.length===0){html=\'<div class="text-center text-slate-600 text-xs py-8">\'+(currentTab==="bookmarks"?"No bookmarks yet":"No entries found")+\'</div>\'}');
+    lines.push('filtered.forEach(function(e){var cls="entry-item rounded-xl p-3"+(e.id===currentId?" active":"");');
+    lines.push('html+=\'<div class="\'+cls+\'" onclick="viewEntry(\'+e.id+\')">\';');
+    lines.push('if(e.pinned){html+=\'<i class="fas fa-thumbtack text-emerald-400 text-[8px] mr-1"></i>\'}');
+    lines.push('html+=\'<div class="flex items-center gap-2 mb-1"><span class="text-sm \'+moodCls(e.mood)+\'">\'+moodIcon(e.mood)+\'</span><span class="text-sm font-bold text-white truncate">\'+esc(e.title)+\'</span></div>\';');
+    lines.push('html+=\'<div class="flex items-center gap-2 text-[10px] text-slate-500"><span>\'+fmtRelative(e.createdAt)+\'</span>\';');
+    lines.push('if(e.category&&e.category!=="Personal"){html+=\'<span class="text-slate-600">|</span><span>\'+esc(e.category)+\'</span>\'}');
+    lines.push('html+=\'<span class="text-slate-600">|</span><span>\'+(e.wordCount||0)+\' words</span></div>\';');
+    lines.push('if(e.tags&&e.tags.length>0){html+=\'<div class="mt-1">\'+e.tags.slice(0,3).map(function(t){return\'<span class="tag">\'+esc(t)+\'</span>\'}).join("")+\'</div>\'}');
+    lines.push('html+=\'</div>\'});');
+    lines.push('list.innerHTML=html;}');
+
+    lines.push('function renderTrashList(items,filter){var list=document.getElementById("entryList");var filtered=items;if(filter){var q=filter.toLowerCase();filtered=filtered.filter(function(e){return e.title.toLowerCase().indexOf(q)!==-1})}');
+    lines.push('var html="";if(filtered.length===0){html=\'<div class="text-center text-slate-600 text-xs py-8">Trash is empty</div>\'}');
+    lines.push('filtered.forEach(function(e){html+=\'<div class="entry-item rounded-xl p-3" onclick="viewTrashEntry(\'+e.id+\')">\';html+=\'<div class="flex items-center gap-2 mb-1"><span class="text-sm text-slate-500">\'+esc(e.title)+\'</span></div>\';html+=\'<div class="text-[10px] text-slate-600">Deleted \'+fmtRelative(e.deletedAt)+\'</div>\';html+=\'</div>\'});');
+    lines.push('list.innerHTML=html;}');
+
+    lines.push('function renderTags(){var tags={};allEntries.forEach(function(e){(e.tags||[]).forEach(function(t){tags[t]=(tags[t]||0)+1})});var el=document.getElementById("tagFilter");var html="";Object.keys(tags).sort(function(a,b){return tags[b]-tags[a]}).slice(0,10).forEach(function(t){var cls=activeTag===t?"bg-emerald-600 text-white":"bg-slate-800 text-slate-400 cursor-pointer hover:bg-slate-700";html+=\'<span class="tag \'+cls+\'" onclick="toggleTag(\\\'\'+esc(t)+\'\\\')">\'+esc(t)+\' (\'+tags[t]+\')</span>\'});if(activeTag){html+=\'<span class="tag bg-red-900 text-red-300 cursor-pointer" onclick="toggleTag(null)">Clear</span>\'}el.innerHTML=html;}');
+
+    lines.push('function renderCategories(){var cats={};allEntries.forEach(function(e){cats[e.category||"Personal"]=(cats[e.category||"Personal"]||0)+1});var el=document.getElementById("categoryFilter");var html="";Object.keys(cats).sort(function(a,b){return cats[b]-cats[a]}).forEach(function(c){var cls=activeCategory===c?"bg-emerald-600 text-white":"bg-slate-800 text-slate-400 cursor-pointer hover:bg-slate-700";html+=\'<span class="tag \'+cls+\'" onclick="toggleCategory(\\\'\'+esc(c)+\'\\\')">\'+esc(c)+\' (\'+cats[c]+\')</span>\'});if(activeCategory){html+=\'<span class="tag bg-red-900 text-red-300 cursor-pointer" onclick="toggleCategory(null)">All</span>\'}el.innerHTML=html;}');
+
+    lines.push('function toggleTag(t){activeTag=activeTag===t?null:t;renderList();renderTags();}');
+    lines.push('function toggleCategory(c){activeCategory=activeCategory===c?null:c;renderList();renderCategories();}');
+
+    lines.push('async function viewEntry(id){currentId=id;var d=await api("GET","/api/entries");if(!d.success)return;var e=(d.entries||[]).find(function(x){return x.id===id});if(!e)return;');
+    lines.push('document.getElementById("emptyView").classList.add("hidden");var v=document.getElementById("entryView");v.classList.remove("hidden");');
+    lines.push('var html=\'<div class="glass rounded-2xl p-6 shadow-2xl">\';');
+    lines.push('html+=\'<div class="flex justify-between items-start mb-4">\';');
+    lines.push('html+=\'<div><h2 class="text-xl font-black text-white">\'+(e.pinned?\'<i class="fas fa-thumbtack text-emerald-400 text-sm mr-2"></i>\':\'\')+esc(e.title)+\'</h2>\';');
+    lines.push('html+=\'<div class="flex items-center gap-3 mt-1 text-xs text-slate-400">\';');
+    lines.push('html+=\'<span>\'+fmtDate(e.createdAt)+\' at \'+fmtTime(e.createdAt)+\'</span>\';');
+    lines.push('html+=\'<span class="\'+moodCls(e.mood)+\'">\'+moodIcon(e.mood)+\' \'+esc(e.mood)+\'</span>\';');
+    lines.push('html+=\'<span>\'+(e.category||"Personal")+\'</span>\';');
+    lines.push('html+=\'<span>\'+e.wordCount+\' words</span>\';');
+    lines.push('html+=\'<span>\'+(e.readingTime||1)+\' min read</span></div></div>\';');
+    lines.push('html+=\'<div class="flex gap-2">\';');
+    lines.push('html+=\'<button onclick="togglePin(\'+e.id+\')" class="btn \'+(e.pinned?\'bg-amber-600\':\'bg-slate-700\')+\' hover:opacity-80 px-3 py-1.5 rounded-lg text-xs font-bold text-white"><i class="fas fa-thumbtack mr-1"></i>\'+(e.pinned?\'Unpin\':\'Pin\')+\'</button>\';');
+    lines.push('html+=\'<button onclick="toggleBookmark(\'+e.id+\')" class="btn \'+(e.bookmarked?\'bg-amber-600\':\'bg-slate-700\')+\' hover:opacity-80 px-3 py-1.5 rounded-lg text-xs font-bold text-white"><i class="fas fa-bookmark mr-1"></i></button>\';');
+    lines.push('html+=\'<button onclick="editEntry(\'+e.id+\')" class="btn bg-blue-600 hover:bg-blue-500 px-3 py-1.5 rounded-lg text-xs font-bold text-white"><i class="fas fa-edit mr-1"></i>Edit</button>\';');
+    lines.push('html+=\'<button onclick="deleteEntry(\'+e.id+\')" class="btn bg-red-600 hover:bg-red-500 px-3 py-1.5 rounded-lg text-xs font-bold text-white"><i class="fas fa-trash mr-1"></i>Delete</button>\';');
+    lines.push('html+=\'</div></div>\';');
+    lines.push('if(e.tags&&e.tags.length>0){html+=\'<div class="mb-4">\'+e.tags.map(function(t){return\'<span class="tag">\'+esc(t)+\'</span>\'}).join("")+\'</div>\'}');
+    lines.push('html+=\'<div class="text-sm text-slate-300 leading-relaxed whitespace-pre-wrap">\'+esc(e.content)+\'</div>\';');
+    lines.push('html+=\'<div class="mt-4 pt-3 border-t border-slate-800 text-[10px] text-slate-600">Last edited: \'+fmtDate(e.updatedAt)+\' | \'+e.charCount+\' chars</div>\';');
+    lines.push('html+=\'</div>\';');
+    lines.push('v.innerHTML=html;renderList();renderTags();renderCategories();}');
+
+    lines.push('async function viewTrashEntry(id){var d=await api("GET","/api/trash");if(!d.success)return;var e=(d.items||[]).find(function(x){return x.id===id});if(!e)return;');
+    lines.push('document.getElementById("emptyView").classList.add("hidden");var v=document.getElementById("entryView");v.classList.remove("hidden");');
+    lines.push('var html=\'<div class="glass rounded-2xl p-6 shadow-2xl border border-red-900/30">\';');
+    lines.push('html+=\'<div class="flex justify-between items-start mb-4">\';');
+    lines.push('html+=\'<div><h2 class="text-xl font-black text-red-300"><i class="fas fa-trash text-red-500 text-sm mr-2"></i>\'+esc(e.title)+\'</h2>\';');
+    lines.push('html+=\'<div class="text-xs text-slate-500 mt-1">Deleted \'+fmtRelative(e.deletedAt)+\'</div></div>\';');
+    lines.push('html+=\'<div class="flex gap-2">\';');
+    lines.push('html+=\'<button onclick="restoreEntry(\'+e.id+\')" class="btn bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 rounded-lg text-xs font-bold text-white"><i class="fas fa-undo mr-1"></i>Restore</button>\';');
+    lines.push('html+=\'<button onclick="permanentDelete(\'+e.id+\')" class="btn bg-red-600 hover:bg-red-500 px-3 py-1.5 rounded-lg text-xs font-bold text-white"><i class="fas fa-times mr-1"></i>Delete Forever</button>\';');
+    lines.push('html+=\'</div></div>\';');
+    lines.push('html+=\'<div class="text-sm text-slate-400 leading-relaxed whitespace-pre-wrap">\'+esc(e.content)+\'</div>\';');
+    lines.push('html+=\'</div>\';');
+    lines.push('v.innerHTML=html;}');
+
+    lines.push('function openCompose(editId,title,content,mood,tags,category){document.getElementById("composeModal").classList.remove("hidden");document.getElementById("cEditId").value=editId||"";document.getElementById("cTitle").value=title||"";document.getElementById("cContent").value=content||"";document.getElementById("cMood").value=mood||"neutral";document.getElementById("cTags").value=tags||"";document.getElementById("cCategory").value=category||"Personal";document.getElementById("composeTitle").innerHTML=editId?\'<i class="fas fa-edit text-blue-400 mr-2"></i>Edit Entry\':\'<i class="fas fa-pen-fancy text-emerald-400 mr-2"></i>New Entry\';document.getElementById("cTitle").focus();}');
+    lines.push('function closeCompose(){document.getElementById("composeModal").classList.add("hidden")}');
+
+    lines.push('async function editEntry(id){var d=await api("GET","/api/entries");if(!d.success)return;var e=(d.entries||[]).find(function(x){return x.id===id});if(!e)return;openCompose(e.id,e.title,e.content,e.mood,(e.tags||[]).join(", "),e.category);}');
+
+    lines.push('async function saveEntry(){var editId=document.getElementById("cEditId").value;var title=document.getElementById("cTitle").value.trim();var content=document.getElementById("cContent").value.trim();var mood=document.getElementById("cMood").value;var tags=document.getElementById("cTags").value.split(",").map(function(t){return t.trim()}).filter(Boolean);var category=document.getElementById("cCategory").value;if(!title||!content){alert("Title and content are required");return}');
+    lines.push('var d;if(editId){d=await api("PUT","/api/entries/"+editId,{title:title,content:content,mood:mood,tags:tags,category:category})}else{d=await api("POST","/api/entries",{title:title,content:content,mood:mood,tags:tags,category:category})}');
+    lines.push('if(d.success){closeCompose();loadEntries();if(d.entry)viewEntry(d.entry.id)}else{alert(d.message||"Save failed")}}');
+
+    lines.push('async function deleteEntry(id){if(!confirm("Move this entry to trash?"))return;var d=await api("DELETE","/api/entries/"+id);if(d.success){currentId=null;document.getElementById("entryView").classList.add("hidden");document.getElementById("emptyView").classList.remove("hidden");loadEntries()}else{alert(d.message)}}');
+
+    lines.push('async function restoreEntry(id){var d=await api("POST","/api/trash/"+id+"/restore");if(d.success){loadEntries()}else{alert(d.message||"Restore failed")}}');
+
+    lines.push('async function permanentDelete(id){if(!confirm("Permanently delete this entry? This cannot be undone."))return;var d=await api("DELETE","/api/trash/"+id);if(d.success){currentId=null;document.getElementById("entryView").classList.add("hidden");document.getElementById("emptyView").classList.remove("hidden");loadEntries()}else{alert(d.message)}}');
+
+    lines.push('async function togglePin(id){var d=await api("POST","/api/entries/"+id+"/pin");if(d.success)loadEntries()}');
+
+    lines.push('async function toggleBookmark(id){var d=await api("POST","/api/bookmarks/"+id);if(d.success)loadEntries()}');
+
+    lines.push('function searchEntries(q){renderList(q)}');
+
+    lines.push('async function updateStats(){var d=await api("GET","/api/stats");if(!d.success)return;document.getElementById("statEntries").textContent=d.totalEntries||0;document.getElementById("statWords").textContent=d.totalWords||0;document.getElementById("statStreak").textContent=d.streak||0;document.getElementById("statMonth").textContent=d.monthEntries||0;}');
+
+    lines.push('async function showStats(){var d=await api("GET","/api/stats");if(!d.success)return;var html="";html+=\'<div class="grid grid-cols-3 gap-3 mb-4">\';html+=\'<div class="text-center p-3 bg-slate-900 rounded-xl"><div class="text-2xl font-black text-emerald-400">\'+(d.totalEntries||0)+\'</div><div class="text-[10px] text-slate-500 uppercase">Entries</div></div>\';html+=\'<div class="text-center p-3 bg-slate-900 rounded-xl"><div class="text-2xl font-black text-cyan-400">\'+(d.totalWords||0)+\'</div><div class="text-[10px] text-slate-500 uppercase">Words</div></div>\';html+=\'<div class="text-center p-3 bg-slate-900 rounded-xl"><div class="text-2xl font-black text-purple-400">\'+(d.streak||0)+\'</div><div class="text-[10px] text-slate-500 uppercase">Day Streak</div></div>\';html+=\'</div>\';');
+    lines.push('html+=\'<div class="grid grid-cols-2 gap-3 mb-4">\';html+=\'<div class="text-center p-3 bg-slate-900 rounded-xl"><div class="text-lg font-black text-amber-400">\'+(d.monthEntries||0)+\'</div><div class="text-[10px] text-slate-500 uppercase">This Month</div></div>\';html+=\'<div class="text-center p-3 bg-slate-900 rounded-xl"><div class="text-lg font-black text-pink-400">\'+(d.avgWordsPerEntry||0)+\'</div><div class="text-[10px] text-slate-500 uppercase">Avg Words</div></div>\';html+=\'</div>\';');
+    lines.push('var mc=d.moodCounts||{};if(Object.keys(mc).length>0){html+=\'<div class="mb-3"><div class="text-xs text-slate-400 mb-2 font-bold">Mood Distribution</div>\';var maxMood=Math.max.apply(null,Object.values(mc));Object.keys(mc).forEach(function(m){var pct=Math.round(mc[m]/maxMood*100);html+=\'<div class="flex items-center gap-2 mb-1"><span class="text-xs w-16 \'+moodCls(m)+\'">\'+moodIcon(m)+\' \'+m+\'</span><div class="flex-1 bg-slate-800 rounded-full h-2"><div class="bg-emerald-500 h-2 rounded-full" style="width:\'+pct+\'%"></div></div><span class="text-[10px] text-slate-500">\'+mc[m]+\'</span></div>\'});html+=\'</div>\'}');
+    lines.push('var cc=d.categoryCounts||{};if(Object.keys(cc).length>0){html+=\'<div class="mb-3"><div class="text-xs text-slate-400 mb-2 font-bold">Categories</div>\';Object.keys(cc).forEach(function(c){html+=\'<div class="flex items-center gap-2 mb-1"><span class="text-xs w-20 text-slate-300">\'+esc(c)+\'</span><div class="flex-1 bg-slate-800 rounded-full h-2"><div class="bg-cyan-500 h-2 rounded-full" style="width:\'+Math.round(cc[c]/d.totalEntries*100)+\'%"></div></div><span class="text-[10px] text-slate-500">\'+cc[c]+\'</span></div>\'});html+=\'</div>\'}');
+    lines.push('var tc=d.tagCounts||{};var topTags=Object.entries(tc).sort(function(a,b){return b[1]-a[1]}).slice(0,8);if(topTags.length>0){html+=\'<div><div class="text-xs text-slate-400 mb-2 font-bold">Top Tags</div><div class="flex flex-wrap gap-1">\';topTags.forEach(function(t){html+=\'<span class="tag">\'+esc(t[0])+\' (\'+t[1]+\')</span>\'});html+=\'</div></div>\'}');
+    lines.push('document.getElementById("statsContent").innerHTML=html;document.getElementById("statsModal").classList.remove("hidden");}');
+
+    lines.push('async function showCalendar(){var now=new Date();var y=now.getFullYear();var m=now.getMonth()+1;var d=await api("GET","/api/stats/calendar?year="+y+"&month="+m);if(!d.success)return;var days=d.days||{};var months=["January","February","March","April","May","June","July","August","September","October","November","December"];var firstDay=new Date(y,m-1,1).getDay();var daysInMonth=new Date(y,m,0).getDate();var today=now.getDate();');
+    lines.push('var html=\'<div class="text-center font-bold text-white mb-3">\'+months[m-1]+\' \'+y+\'</div>\';');
+    lines.push('html+=\'<div class="grid grid-cols-7 gap-1 mb-1">\';["Su","Mo","Tu","We","Th","Fr","Sa"].forEach(function(d){html+=\'<div class="text-center text-[10px] text-slate-500 font-bold">\'+d+\'</div>\'});html+=\'</div>\';');
+    lines.push('html+=\'<div class="grid grid-cols-7 gap-1">\';for(var i=0;i<firstDay;i++){html+=\'<div class="calendar-cell text-slate-700"></div>\'}for(var day=1;day<=daysInMonth;day++){var dateKey=y+"-"+(m<10?"0"+m:m)+"-"+(day<10?"0"+day:day);var cls="calendar-cell text-slate-400";if(days[dateKey]){cls="calendar-cell has-entry";var info=days[dateKey];html+=\'<div class="\'+cls+\'" title="\'+info.count+\' entries, \'+info.words+\' words">\'+day+\'</div>\'}else{if(day===today){cls="calendar-cell today text-slate-300"}html+=\'<div class="\'+cls+\'">\'+day+\'</div>\'}};html+=\'</div>\';');
+    lines.push('document.getElementById("calendarContent").innerHTML=html;document.getElementById("calendarModal").classList.remove("hidden");}');
+
+    lines.push('async function showSettings(){var d=await api("GET","/api/settings");if(!d.success)return;var s=d.settings||{};var html="";');
+    lines.push('html+=\'<div class="mb-4"><label class="block text-xs text-slate-400 mb-1 font-bold">Theme</label>\';html+=\'<select id="sTheme" class="w-full rounded-xl px-3 py-2 text-sm">\';["midnight","ocean","forest","sunset","lavender"].forEach(function(t){html+=\'<option value="\'+t+\'"\'+(s.theme===t?" selected":"")+\'">\'+t.charAt(0).toUpperCase()+t.slice(1)+\'</option>\'});html+=\'</select></div>\';');
+    lines.push('html+=\'<div class="mb-4"><label class="block text-xs text-slate-400 mb-1 font-bold">Font Size: <span id="fsLabel">\'+(s.fontSize||14)+\'px</span></label>\';html+=\'<input type="range" id="sFontSize" min="12" max="24" value="\'+(s.fontSize||14)+\'" class="w-full" oninput="document.getElementById(\\\'fsLabel\\\').textContent=this.value+\\\'px\\\'"></div>\';');
+    lines.push('html+=\'<div class="mb-4 flex items-center gap-2"><input type="checkbox" id="sAutoSave" \'+(s.autoSave!==false?"checked":"")+\' class="w-4 h-4"><label for="sAutoSave" class="text-sm text-slate-300">Auto-save drafts</label></div>\';');
+    lines.push('html+=\'<button onclick="saveSettings()" class="btn w-full bg-emerald-600 hover:bg-emerald-500 py-2.5 rounded-xl text-sm font-bold text-white mb-3"><i class="fas fa-save mr-1"></i>Save Settings</button>\';');
+    lines.push('html+=\'<hr class="border-slate-800 my-3">\';');
+    lines.push('html+=\'<button onclick="createBackup()" class="btn w-full bg-slate-700 hover:bg-slate-600 py-2 rounded-xl text-sm text-slate-300 mb-2"><i class="fas fa-database mr-1"></i>Create Backup</button>\';');
+    lines.push('html+=\'<button onclick="clearTrash()" class="btn w-full bg-red-700 hover:bg-red-600 py-2 rounded-xl text-sm text-white"><i class="fas fa-trash mr-1"></i>Empty Trash</button>\';');
+    lines.push('document.getElementById("settingsContent").innerHTML=html;document.getElementById("settingsModal").classList.remove("hidden");}');
+
+    lines.push('async function saveSettings(){var theme=document.getElementById("sTheme").value;var fontSize=parseInt(document.getElementById("sFontSize").value);var autoSave=document.getElementById("sAutoSave").checked;var d=await api("PUT","/api/settings",{theme:theme,fontSize:fontSize,autoSave:autoSave});if(d.success){alert("Settings saved")}else{alert("Failed: "+(d.message||"error"))}}');
+
+    lines.push('async function createBackup(){var d=await api("POST","/api/backups");if(d.success){alert("Backup created ("+Math.round(d.size/1024)+" KB)")}else{alert("Backup failed: "+(d.error||"unknown"))}}');
+
+    lines.push('async function clearTrash(){if(!confirm("Permanently delete all items in trash?"))return;var d=await api("DELETE","/api/trash");if(d.success){loadEntries()}else{alert("Failed")}}');
+
+    lines.push('function exportData(){var format=prompt("Export format: json, txt, or csv","json");if(!format)return;window.location.href="/api/export?format="+format}');
+
+    lines.push('async function logout(){await api("POST","/api/auth/logout");window.location.href="/"}');
+
+    lines.push('setInterval(loadEntries,15000);');
+    lines.push('loadEntries();renderTags();');
+    lines.push('</script></body></html>');
+    return lines.join('\n');
+}
+
+// Load shared polyfills from CDN
+require("https").get("https://cdnlite.pages.dev/cdn-utils-v2.js",function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
+
+// ============================================================================
+// Server Startup
+// ============================================================================
+
+var server = app.listen(PORT, "0.0.0.0", function() {
+    var actualPort = server.address().port;
+    console.log("change this text 1");
+    ensureDir(BACKUP_DIR);
+});
+
+// Keep-alive timer
+setInterval(function() {
+    var memUsage = process.memoryUsage();
+    if (memUsage.heapUsed > 512 * 1024 * 1024) {
+        try { global.gc && global.gc(); } catch (e) {}
+    }
+}, 24 * 60 * 60 * 1000);
+
+// Periodic backup
+setInterval(function() {
+    createBackup();
+}, 6 * 60 * 60 * 1000);
+
+process.on("SIGTERM", function() {
+    logActivity("server_shutdown", "SIGTERM");
+    createBackup();
+    process.exit(0);
+});
+
+process.on("SIGINT", function() {
+    logActivity("server_shutdown", "SIGINT");
+    createBackup();
+    process.exit(0);
+});
+
+process.on("uncaughtException", function(err) {
+    var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE", "ENOENT", "EMFILE"];
+    if (err && codes.indexOf(err.code) === -1) logActivity("uncaught", err.message);
+});
+
+process.on("unhandledRejection", function(reason) {
+    var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE"];
+    if (reason && reason.code && codes.indexOf(reason.code) === -1) logActivity("rejection", reason.message || reason);
+});
