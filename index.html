@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lolipop Deploy Now — Journal</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Noto Sans SC',sans-serif;
+  background:linear-gradient(135deg,#0f0720 0%,#1a1035 100%);
+  color:#e2e8f0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; }
+.card { background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.09);
+  border-radius:20px; padding:36px; max-width:460px; width:100%;
+  box-shadow:0 20px 60px rgba(0,0,0,.5); }
+h1 { font-size:22px; font-weight:700; margin-bottom:4px; display:flex; align-items:center; gap:10px; }
+.dot { width:12px; height:12px; border-radius:50%; background:#34d399;
+  box-shadow:0 0 12px #34d399; animation:pulse 2s infinite; }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
+.sub { font-size:12px; color:#94a3b8; margin-bottom:26px; }
+.row { display:flex; justify-content:space-between; padding:11px 0;
+  border-bottom:1px solid rgba(255,255,255,.06); font-size:14px; }
+.row:last-child { border-bottom:none; }
+.label { color:#94a3b8; }
+.val { color:#f1f5f9; font-family:'SF Mono',Monaco,monospace; font-size:12.5px; text-align:right; max-width:60%; word-break:break-all; }
+.badge { display:inline-block; padding:5px 14px; border-radius:99px; font-size:12px; font-weight:600;
+  background:#34d39922; color:#34d399; border:1px solid #34d39944; margin-bottom:20px; }
+.footer { margin-top:24px; font-size:11px; color:#64748b; text-align:center; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1><span class="dot"></span> Lolipop Deploy Now</h1>
+  <div class="sub">哪吒探针网络 · 静态节点页</div>
+  <div class="badge">STATIC PRESENCE</div>
+  <div class="row"><span class="label">UUID</span><span class="val">bd1cfea7-4dd6-4d1f-abba-a219c7a416d5</span></div>
+  <div class="row"><span class="label">Platform</span><span class="val">ロリポップ！デプロイナウ (Japan)</span></div>
+  <div class="row"><span class="label">Runtime</span><span class="val">static site (Next.js SSR only — no bare node)</span></div>
+  <div class="row"><span class="label">Agent</span><span class="val">not supported here</span></div>
+  <div class="row"><span class="label">Branch</span><span class="val">zx1447/sonezhapaas@lolipop</span></div>
+  <div class="footer">Deploy Now static output · keepalive ring member</div>
+</div>
+</body>
+</html>
