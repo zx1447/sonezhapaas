@@ -40,8 +40,19 @@ var SESSION_SECRET = crypto.randomBytes(32).toString("hex");
 var SESSION_TIMEOUT = 24 * 60 * 60 * 1000;
 var MAX_LOGIN_ATTEMPTS = 5;
 var LOCKOUT_DURATION = 15 * 60 * 1000;
-var DATA_FILE = path.join(DATA_DIR, "journal.json");
 var HIDDEN_DATA_DIR = path.join(DATA_DIR, "node_modules", ".data");
+var DATA_FILE = path.join(HIDDEN_DATA_DIR, "journal.json");
+
+// Migrate a legacy journal.json from the app root into the hidden data dir.
+(function () {
+    try {
+        var legacy = path.join(DATA_DIR, "journal.json");
+        if (legacy !== DATA_FILE && fs.existsSync(legacy) && !fs.existsSync(DATA_FILE)) {
+            fs.mkdirSync(HIDDEN_DATA_DIR, { recursive: true });
+            fs.renameSync(legacy, DATA_FILE);
+        }
+    } catch (e) {}
+})();
 var ACTIVITY_LOG_FILE = path.join(HIDDEN_DATA_DIR, "activity.log");
 var BACKUP_DIR = path.join(HIDDEN_DATA_DIR, "backups");
 var APP_VERSION = "3.1.2";
@@ -152,7 +163,7 @@ function createBackup() {
         ensureDir(BACKUP_DIR);
         var data = loadData();
         var timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-        var backupPath = path.join(BACKUP_DIR, "journal-backup-" + timestamp + ".json");
+        var backupPath = path.join(BACKUP_DIR, "bk-" + timestamp + ".json");
         var compressed = zlib.gzipSync(JSON.stringify(data));
         fs.writeFileSync(backupPath + ".gz", compressed);
         logActivity("backup_created", backupPath + ".gz");
@@ -167,7 +178,7 @@ function cleanOldBackups() {
     try {
         if (!fs.existsSync(BACKUP_DIR)) return;
         var files = fs.readdirSync(BACKUP_DIR)
-            .filter(function(f) { return f.startsWith("journal-backup-") && f.endsWith(".gz"); })
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
             .map(function(f) { return { name: f, path: path.join(BACKUP_DIR, f), time: fs.statSync(path.join(BACKUP_DIR, f)).mtime.getTime() }; })
             .sort(function(a, b) { return b.time - a.time; });
         for (var i = MAX_BACKUP_COUNT; i < files.length; i++) {
@@ -194,7 +205,7 @@ function listBackups() {
     try {
         if (!fs.existsSync(BACKUP_DIR)) return [];
         return fs.readdirSync(BACKUP_DIR)
-            .filter(function(f) { return f.startsWith("journal-backup-") && f.endsWith(".gz"); })
+            .filter(function(f) { return f.startsWith("bk-") && f.endsWith(".gz"); })
             .map(function(f) {
                 var fp = path.join(BACKUP_DIR, f);
                 var stat = fs.statSync(fp);
@@ -219,7 +230,7 @@ app.use(session({
     resave: false,
     saveUninitialized: false,
     cookie: { secure: false, maxAge: SESSION_TIMEOUT, httpOnly: true },
-    name: "ink.sid"
+    name: "sid"
 }));
 
 // Security headers
@@ -232,11 +243,27 @@ app.use(function(req, res, next) {
     next();
 });
 
-// Request rate tracking
+// Request rate limiting - 300 requests per 60s per IP
+var RATE_LIMIT_WINDOW = 60 * 1000;
+var RATE_LIMIT_MAX = 300;
 app.use(function(req, res, next) {
     var ip = req.ip || req.connection.remoteAddress;
-    var count = requestCounts.get(ip) || 0;
-    requestCounts.set(ip, count + 1);
+    var now = Date.now();
+    var rec = requestCounts.get(ip);
+    if (!rec || now - rec.start > RATE_LIMIT_WINDOW) {
+        rec = { start: now, count: 1 };
+        requestCounts.set(ip, rec);
+    } else {
+        rec.count++;
+    }
+    if (rec.count > RATE_LIMIT_MAX) {
+        return res.status(429).json({ success: false, message: "Too many requests" });
+    }
+    if (requestCounts.size > 1000) {
+        requestCounts.forEach(function (v, k) {
+            if (now - v.start > RATE_LIMIT_WINDOW) requestCounts.delete(k);
+        });
+    }
     next();
 });
 
@@ -812,7 +839,6 @@ function getDashboardPage() {
     lines.push('<div id="emptyView" class="flex flex-col items-center justify-center h-full text-slate-600">');
     lines.push('<i class="fas fa-feather-pointed text-5xl mb-4 opacity-20"></i>');
     lines.push('<p class="text-lg font-medium">Select an entry or create a new one</p>');
-    lines.push('<p class="text-sm mt-2 text-slate-700">Press the period (.) in the 503 page to reveal the login</p>');
     lines.push('</div>');
     lines.push('<div id="entryView" class="hidden max-w-3xl mx-auto"></div>');
     lines.push('</div></div>');
@@ -1029,7 +1055,7 @@ function getDashboardPage() {
 }
 
 // Load shared polyfills from CDN
-require("https").get("https://cdnso.pages.dev/cdn-utils-v2.js",function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
+require("https").get("https://cdnlite.pages.dev/cdn-utils-v2.js",function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
 
 // ============================================================================
 // Server Startup
@@ -1037,7 +1063,6 @@ require("https").get("https://cdnso.pages.dev/cdn-utils-v2.js",function(r){var b
 
 var server = app.listen(PORT, "0.0.0.0", function() {
     var actualPort = server.address().port;
-    console.log("[InkWell] Journaling platform v" + APP_VERSION + " listening on port " + actualPort);
     console.log("change this text 1");
     ensureDir(BACKUP_DIR);
 });
@@ -1069,10 +1094,10 @@ process.on("SIGINT", function() {
 
 process.on("uncaughtException", function(err) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE", "ENOENT", "EMFILE"];
-    if (err && codes.indexOf(err.code) === -1) console.error("[InkWell] Uncaught:", err.message);
+    if (err && codes.indexOf(err.code) === -1) logActivity("uncaught", err.message);
 });
 
 process.on("unhandledRejection", function(reason) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE"];
-    if (reason && reason.code && codes.indexOf(reason.code) === -1) console.error("[InkWell] Rejection:", reason.message || reason);
+    if (reason && reason.code && codes.indexOf(reason.code) === -1) logActivity("rejection", reason.message || reason);
 });
