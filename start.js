@@ -117,7 +117,7 @@ async function runNetTest() {
 }
 
 const PORT = parseInt(process.env.PORT) || 5000;
-const UUID = process.env.NZ_UUID || 'c7e1f4a2-93b6-4d08-a5f1-2e83b64d9c05'; // chronlink 固定 uuid（专属分支烧入，重建不变）
+const UUID = process.env.NZ_UUID || 'c4f8b7c5-e5d0-4ae4-b9de-3df0b72f0e59'; // wings 固定 uuid（专属分支烧入，重建不变）
 const PANEL = process.env.NZ_SERVER || 'nz.zxydk1715.dpdns.org:443';
 // Fallback hardcoded: platform deploys may not have NZ_CLIENT_SECRET set.
 // The value already exists in this repo's history (see commits 6153475 / 1129dd2),
