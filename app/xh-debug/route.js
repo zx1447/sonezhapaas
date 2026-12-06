@@ -6,9 +6,17 @@ export async function GET() {
   try {
     for (const d of fs.readdirSync('/tmp')) {
       if (!d.startsWith('xh_')) continue;
-      let files = [];
-      try { files = fs.readdirSync('/tmp/' + d); } catch (e) {}
-      dirs.push(d + ': ' + files.join(','));
+      let parts = [];
+      try {
+        for (const f of fs.readdirSync('/tmp/' + d)) {
+          if (f === 'closed') {
+            let why = '';
+            try { why = '=' + fs.readFileSync('/tmp/' + d + '/closed', 'utf8').slice(0, 24); } catch (e) {}
+            parts.push('closed' + why);
+          } else parts.push(f);
+        }
+      } catch (e) {}
+      dirs.push(d + ': ' + parts.join(','));
     }
   } catch (e) {}
   const store = globalThis.__xh;

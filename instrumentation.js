@@ -27,7 +27,7 @@ export async function register() {
     if (s.timer) clearInterval(s.timer);
     try { s.target && s.target.destroy(); } catch (e) {}
     try { s.res && s.res.end(); } catch (e) {}
-    try { fs.writeFileSync(s.dir + '/closed', '1'); } catch (e) {}
+    try { fs.writeFileSync(s.dir + '/closed', why || '1'); } catch (e) {}
     setTimeout(() => { try { fs.rmSync(s.dir, { recursive: true, force: true }); } catch (e) {} }, 8000);
     store.sessions.delete(s.id);
     globalThis.__probe.sessions = store.sessions.size;
