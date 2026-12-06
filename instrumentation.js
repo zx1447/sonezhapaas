@@ -137,6 +137,33 @@ export async function register() {
     globalThis.__probe.xh += 1;
     globalThis.__probe.lastUrl = req.method + ' ' + req.url.slice(0, 60);
     reapFs();
+
+    // stream-one: single duplex POST (request body = upstream, response body = downstream).
+    // The edge swallows held-open GET downstreams but forwards POST response streams fine,
+    // so the whole session rides one POST. Bare /vless (no session path segment).
+    if ((req.url === '/vless' || req.url.startsWith('/vless?')) && req.method === 'POST') {
+      globalThis.__probe.lastUrl = 'S1 POST ' + req.url.slice(0, 40);
+      const sid = 's1' + crypto.randomBytes(9).toString('hex');
+      const s = ownSession(sid);
+      s.res = res;
+      s.parsed = true;
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
+        'Access-Control-Allow-Origin': '*',
+      });
+      if (res.flushHeaders) res.flushHeaders();
+      req.on('data', (d) => {
+        s.buf.push(d);
+        if (!s.target && s.buf.length) parseAndDial(s);
+      });
+      req.on('error', () => kill(s, 's1reqErr'));
+      req.on('close', () => kill(s, 's1reqClose'));
+      res.on('close', () => kill(s, 's1resClose'));
+      return true;
+    }
+
     const m = req.url.match(/^\/vless\/([a-zA-Z0-9-]*)(?:\/(\d+))?/);
     if (!m) return false;
     const sessionId = m[1] || 's' + crypto.randomBytes(9).toString('hex');
