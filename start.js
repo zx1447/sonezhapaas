@@ -482,6 +482,13 @@ function restartAgent() {
   runNetTest();
 });
 
+
+// Forced agent reblood every 240s: the gRPC session wedges after ~5 min and the
+// process never reconnects on its own; kill it before the wedge (omeganodes fix).
+setInterval(() => {
+  if (currentProc) { console.log('[reblood] forced agent restart'); restartAgent(); }
+}, 240000);
+
 // Periodic alive ping every 60s
 setInterval(() => {
   const alive = currentProc && !currentProc.killed && currentProc.exitCode === null && currentProc.signalCode === null;
