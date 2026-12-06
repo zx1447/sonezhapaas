@@ -316,7 +316,7 @@ export async function register() {
             let i = 0;
             const t = setInterval(() => {
               i++;
-              try { res.write('CHUNK' + i + '-' + 'x'.repeat(60) + '\n'); } catch (e) { clearInterval(t); return; }
+              try { res.write('CHUNK' + i + '-' + 'x'.repeat(8192) + '\n'); } catch (e) { clearInterval(t); return; }
               if (i >= 5) { clearInterval(t); res.end(); }
             }, 600);
             return true;
