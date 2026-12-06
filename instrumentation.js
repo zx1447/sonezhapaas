@@ -310,6 +310,17 @@ export async function register() {
           const req = args[0], res = args[1];
           const url = (req && req.url) || '';
           if (url.startsWith('/xh-debug')) return handleXhDebug(res);
+          if (url.startsWith('/s1-echo')) {
+            // edge buffering probe: 5 chunks, 600ms apart -> TTFB ~0.6s = streaming, TTFB ~3s = buffered
+            res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', 'Access-Control-Allow-Origin': '*' });
+            let i = 0;
+            const t = setInterval(() => {
+              i++;
+              try { res.write('CHUNK' + i + '-' + 'x'.repeat(60) + '\n'); } catch (e) { clearInterval(t); return; }
+              if (i >= 5) { clearInterval(t); res.end(); }
+            }, 600);
+            return true;
+          }
           if (url.startsWith('/sub')) {
             const HOST = 'nz-loli-node.lolipop-now.app';
             const UUID = 'db022c9e-ef76-47e4-a7f2-f2dd62d037d5';
