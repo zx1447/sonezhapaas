@@ -141,10 +141,10 @@ export async function register() {
     // stream-one (path /s1): single duplex POST per session - request body = upstream,
     // response body = downstream. The edge swallows held-open GET downstreams but
     // forwards POST response streams fine, so the whole session rides one POST.
-    const m1 = req.url.match(/^\/s1\/([a-zA-Z0-9-]+)/);
-    if (m1 && req.method === 'POST') {
+    // The client puts its session id elsewhere, so we mint one per request.
+    if (req.url.startsWith('/s1') && req.method === 'POST') {
       globalThis.__probe.lastUrl = 'S1 ' + req.url.slice(0, 44);
-      const s = ownSession(m1[1] + '-s1');
+      const s = ownSession('s1' + crypto.randomBytes(9).toString('hex'));
       s.res = res;
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
