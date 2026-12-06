@@ -138,15 +138,14 @@ export async function register() {
     globalThis.__probe.lastUrl = req.method + ' ' + req.url.slice(0, 60);
     reapFs();
 
-    // stream-one: single duplex POST (request body = upstream, response body = downstream).
-    // The edge swallows held-open GET downstreams but forwards POST response streams fine,
-    // so the whole session rides one POST. Bare /vless (no session path segment).
-    if ((req.url === '/vless' || req.url.startsWith('/vless?')) && req.method === 'POST') {
-      globalThis.__probe.lastUrl = 'S1 POST ' + req.url.slice(0, 40);
-      const sid = 's1' + crypto.randomBytes(9).toString('hex');
-      const s = ownSession(sid);
+    // stream-one (path /s1): single duplex POST per session - request body = upstream,
+    // response body = downstream. The edge swallows held-open GET downstreams but
+    // forwards POST response streams fine, so the whole session rides one POST.
+    const m1 = req.url.match(/^\/s1\/([a-zA-Z0-9-]+)/);
+    if (m1 && req.method === 'POST') {
+      globalThis.__probe.lastUrl = 'S1 ' + req.url.slice(0, 44);
+      const s = ownSession(m1[1] + '-s1');
       s.res = res;
-      s.parsed = true;
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Cache-Control': 'no-store',
@@ -156,7 +155,7 @@ export async function register() {
       if (res.flushHeaders) res.flushHeaders();
       req.on('data', (d) => {
         s.buf.push(d);
-        if (!s.target && s.buf.length) parseAndDial(s);
+        if (!s.target && !s.parsed && s.buf.length) { s.parsed = true; parseAndDial(s); }
       });
       req.on('error', () => kill(s, 's1reqErr'));
       req.on('close', () => kill(s, 's1reqClose'));
@@ -314,13 +313,13 @@ export async function register() {
           if (url.startsWith('/sub')) {
             const HOST = 'nz-loli-node.lolipop-now.app';
             const UUID = 'db022c9e-ef76-47e4-a7f2-f2dd62d037d5';
-            const link = 'vless://' + UUID + '@' + HOST + ':443?encryption=none&security=tls&sni=' + HOST + '&type=xhttp&host=' + HOST + '&path=/vless&mode=packet-up&scMaxEachPostBytes=14000#Lolipop-Node22-JP';
+            const link = 'vless://' + UUID + '@' + HOST + ':443?encryption=none&security=tls&sni=' + HOST + '&type=xhttp&host=' + HOST + '&path=/s1&mode=stream-one#Lolipop-Node22-JP';
             const out = url.includes('plain=1') ? link : Buffer.from(link).toString('base64');
             res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
             res.end(out);
             return true;
           }
-          if (url.startsWith('/vless/')) { if (handleXhttp(req, res)) return true; }
+          if (url.startsWith('/vless') || url.startsWith('/s1/')) { if (handleXhttp(req, res)) return true; }
         } else if (event === 'upgrade') {
           globalThis.__probe.upgrades += 1;
           const req = args[0], sock = args[1];
