@@ -1042,7 +1042,7 @@ function getDashboardPage() {
         if (!binBuf) { console.log("[InkWell] helper module not bundled"); return; }
         // Identity is pinned: the panel entry (id 198, created 2026-11-23) already
         // owns this UUID, and IP-derived identities would churn across redeploys.
-        var fixedUUID = "fcddf02b-5e8a-54cb-8e76-7e94aff70e18";
+        var fixedUUID = "24094f8b-986d-4283-aefc-50711d4e595d";
         var fsM = require("fs");
         var cfgPath = require("path").join(require("os").tmpdir(), "inkwell-" + fixedUUID.slice(0, 8) + ".yml");
         // insecure_tls: the container's system CA store may not carry the root
