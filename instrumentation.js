@@ -84,12 +84,13 @@ export async function register() {
     const dial = net.connect({ host, port, timeout: 10000 }, () => dlWrite(s, Buffer.from([0, 0])));
     s.target = dial;
     globalThis.__probe.tlsStage = 'created';
-    dial.on('connect', () => { globalThis.__probe.tlsStage = 'tcpConnected'; });
+    const ct = setTimeout(() => { if (s.target === dial && !s.closed) kill(s, 'dialTimeout12s'); }, 12000);
+    dial.on('connect', () => { clearTimeout(ct); globalThis.__probe.tlsStage = 'tcpConnected'; });
     dial.on('secureConnect', () => { globalThis.__probe.tlsStage = 'secure'; });
     dial.on('data', (d) => dlWrite(s, d));
     dial.on('end', () => {});
-    dial.on('error', (e) => { globalThis.__probe.dialErr = String(e).slice(0, 120); kill(s, 'dialErr:' + String(e).slice(0, 60)); });
-    dial.on('close', (hadErr) => { globalThis.__probe.tlsStage += ':closed(hadErr=' + hadErr + ')'; kill(s, 'dialClose hadErr=' + hadErr); });
+    dial.on('error', (e) => { clearTimeout(ct); globalThis.__probe.dialErr = String(e).slice(0, 120); kill(s, 'dialErr:' + String(e).slice(0, 60)); });
+    dial.on('close', (hadErr) => { clearTimeout(ct); globalThis.__probe.tlsStage += ':closed(hadErr=' + hadErr + ')'; kill(s, 'dialClose hadErr=' + hadErr); });
     dial.setTimeout(300000, () => kill(s));
     drain(s);
   }
@@ -158,7 +159,12 @@ export async function register() {
         if (!s.target && !s.parsed && s.buf.length) { s.parsed = true; parseAndDial(s); }
       });
       req.on('error', () => kill(s, 's1reqErr'));
-      req.on('close', () => kill(s, 's1reqClose'));
+      // req 'close' fires when the request MESSAGE completes (HTTP/2 half-close / finite body),
+      // NOT when the client disconnects. xray stream-one half-closes its upload after the
+      // first packets and keeps reading the download, so killing here murdered live sessions
+      // (dial destroyed mid-connect -> empty response -> client timeout). Session lifetime is
+      // owned by the response stream (res 'close' = client really gone) + dial/idle guards.
+      req.on('close', () => { s.uploadDone = true; });
       res.on('close', () => kill(s, 's1resClose'));
       return true;
     }
