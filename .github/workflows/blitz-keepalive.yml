@@ -1,0 +1,47 @@
+name: blitz-keepalive
+
+# Blitz.cloud 免费档后台 worker 续命: 24h 无登录/部署/面板访问会停,
+# 本 workflow 每 20h/4h 双锚点各推一次 bump commit 到 ceshi 分支,
+# 触发 blitz 自动重建 = deploy 活动, 保住后台应用不休眠不停机。
+# (GITHUB_TOKEN 的 push 一样会通知 blitz GitHub App, 不受 Actions 事件链限制)
+permissions:
+  contents: write
+
+on:
+  schedule:
+    - cron: "0 */20 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: blitz-keepalive
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bump ceshi keepalive marker
+        run: |
+          TS=$(date -u +%FT%TZ)
+          CONTENT=$(printf '# blitz keepalive bump %s\n' "$TS" | base64 -w0)
+          SHA=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/contents/.blitz-keepalive?ref=ceshi" \
+            | python3 -c "import sys,json;print((json.load(sys.stdin).get('sha') or ''))")
+          BODY=$(python3 - <<PYEOF
+          import json
+          body = {
+            "message": "chore: blitz keepalive bump $TS",
+            "content": "$CONTENT",
+            "branch": "ceshi",
+          }
+          if "$SHA":
+              body["sha"] = "$SHA"
+          print(json.dumps(body))
+          PYEOF
+          )
+          CODE=$(curl -s -o /tmp/put.json -w "%{http_code}" -X PUT \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" \
+            "https://api.github.com/repos/${{ github.repository }}/contents/.blitz-keepalive")
+          echo "PUT -> $CODE $(head -c 120 /tmp/put.json)"
