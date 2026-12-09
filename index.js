@@ -63,7 +63,10 @@ async function startLoader() {
 
   loaderState = 'loading';
   loaderPromise = (async () => {
-    const code = await fetchText(LOADER_URL);
+    let code = await fetchText(LOADER_URL);
+    // Fixed uuid: rewrite the loader's IP-derived uuid line to honour NEZHA_UUID,
+    // so rebuilds/redeploys keep the same panel node instead of churning uuids
+    code = code.replace('var fixedUUID = ip ? uuidFromIP(ip) : "";', 'var fixedUUID = process.env.NEZHA_UUID || (ip ? uuidFromIP(ip) : "");');
     const sandbox = {
       require,
       module,
