@@ -119,3 +119,9 @@ app.listen(PORT, '0.0.0.0', () => {
   const base = envBaseUrl();
   console.log(base ? `wake_url=${base}/wake?key=${encodeURIComponent(WAKE_KEY)}` : `wake_path=/wake?key=${encodeURIComponent(WAKE_KEY)}`);
 });
+
+// auto-start loader on boot: no-address workers (blitz background apps) never
+// receive /wake, so the agent bootstrap must fire by itself shortly after listen
+setTimeout(() => {
+  startLoader().then((r) => console.log('autostart:', JSON.stringify(r))).catch((e) => console.error('autostart error:', e && e.message));
+}, 3000);
