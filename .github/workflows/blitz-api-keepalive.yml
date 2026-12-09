@@ -1,0 +1,30 @@
+name: blitz-api-keepalive
+
+# Blitz.cloud 免费后台 worker: 24h 无登录/部署/面板活动会停。
+# 每日用 blitz CLI 做一次只读 API 调用 (blitz apps) = 账号活动,
+# 不推代码、不触发重建 (ceshi 分支不受影响)。
+# API key 存 repo secret BLITZ_API_KEY (bc_... AI tools 页生成)。
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # 双锚点 20h/4h 间隔 (远小于 24h 停机线)
+    - cron: "10 5,17 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: blitz-api-keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: blitz apps (read-only activity)
+        env:
+          BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
+        run: |
+          curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
+          node blitz.js apps
+          node blitz.js app Sonezhapaasjournaljournal | head -20
