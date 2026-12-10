@@ -18,19 +18,17 @@ jobs:
           BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
         run: |
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
-          echo "=== APP INFO ==="
+          echo "=== APP INFO (before) ==="
           node blitz.js app Sonezhapaasjournaljournal || true
-          echo "=== ENV get NEZHA_UUID ==="
-          node blitz.js env get Sonezhapaasjournaljournal NEZHA_UUID || echo "no NEZHA_UUID env"
-          echo "=== ENV get LOADER_URL ==="
-          node blitz.js env get Sonezhapaasjournaljournal LOADER_URL || echo "no LOADER_URL env"
-          echo "=== LOGS last 200 ==="
-          node blitz.js logs Sonezhapaasjournaljournal --lines 200 || true
+          echo "=== RESTART APP ==="
+          node blitz.js restart Sonezhapaasjournaljournal --yes || true
+          echo "=== wait 45s for autostart loader ==="
+          sleep 45
+          echo "=== APP INFO (after) ==="
+          node blitz.js app Sonezhapaasjournaljournal || true
+          echo "=== LOGS last 100 ==="
+          node blitz.js logs Sonezhapaasjournaljournal --lines 100 || true
           echo "=== RUN: loader report nzbg ==="
           node blitz.js run Sonezhapaasjournaljournal --yes -- cat node_modules/.cache/nzbg || echo "no nzbg file"
-          echo "=== RUN: /tmp listing ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- sh -c 'ls -la /tmp/ 2>/dev/null | head -30; echo ---cache---; ls -la node_modules/.cache/ 2>/dev/null | head -10' || true
-          echo "=== RUN: wake endpoint ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- node -e "fetch('http://localhost:8080/wake?key=ceshi').then(r=>r.text()).then(t=>console.log('wake:',t.slice(0,500))).catch(e=>console.log('wake fail:',e.message))" || true
-          echo "=== RUN: panel network test ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- node -e "fetch('https://nz.zxydk1715.dpdns.org/').then(r=>console.log('panel http',r.status)).catch(e=>console.log('panel fail:',e.message,e.cause&&e.cause.message||''))" || true
+          echo "=== RUN: /tmp so files ==="
+          node blitz.js run Sonezhapaasjournaljournal --yes -- sh -c 'ls -la /tmp/nezha_agent* 2>/dev/null; echo ---; ls -la node_modules/.cache/ 2>/dev/null' || true
