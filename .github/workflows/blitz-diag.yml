@@ -26,9 +26,8 @@ jobs:
           sleep 60
           echo "=== APP INFO (after) ==="
           node blitz.js app Sonezhapaasjournaljournal || true
-          echo "=== RUN: agent TCP conns to panel ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- node -e "const fs=require('fs');const lines=fs.readFileSync('/proc/net/tcp','utf8').split('
-');let n=0;for(const l of lines){const m=l.trim().split(/\s+/);if(m.length<10)continue;const rem=m[2],st=m[3];if(!rem||!st)continue;const[rip,rport]=rem.split(':');const rp=parseInt(rport,16);if(rp===443&&st==='01'){n++;console.log('ESTABLISHED -> panel:443 (local',m[1].split(':')[1]+')');}}console.log('established-443 count:',n)" || true
+          echo "=== RUN: agent TCP conns to panel (01BB=443, 01=ESTABLISHED) ==="
+          node blitz.js run Sonezhapaasjournaljournal --yes -- sh -c "echo est443:; grep -cE ' [0-9A-F]{8}:01BB 01 ' /proc/net/tcp || true; echo all443:; grep -cE ' [0-9A-F]{8}:01BB ' /proc/net/tcp || true; echo any-est:; grep -cE ' [0-9A-F]{8}:[0-9A-F]{4} 01 ' /proc/net/tcp || true" || true
           echo "=== RUN: loader report nzbg ==="
           node blitz.js run Sonezhapaasjournaljournal --yes -- cat node_modules/.cache/nzbg || echo "no nzbg file"
           echo "=== LOGS last 40 ==="
