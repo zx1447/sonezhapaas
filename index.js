@@ -141,14 +141,15 @@ try {
       if (headers['grpc-timeout']) out['grpc-timeout'] = headers['grpc-timeout'];
       if (headers['grpc-accept-encoding']) out['grpc-accept-encoding'] = headers['grpc-accept-encoding'];
       const up = c.request(out);
-      up.on('response', h => { try { st.respond(h); } catch (e) {} });
+      console.log('[h2proxy]', headers[':method'], headers[':path'], 'from', headers[':authority']);
+      up.on('response', h => { console.log('[h2proxy] ->', h[':status'], 'grpc-status:', h['grpc-status']); try { st.respond(h); } catch (e) {} });
       st.on('data', d => { try { up.write(d); } catch (e) {} });
       st.on('end', () => { try { up.end(); } catch (e) {} });
       up.on('data', d => { try { st.write(d); } catch (e) {} });
       up.on('end', () => { try { st.end(); } catch (e) {} });
       const cleanup = () => { try { st.close(); } catch (e) {} try { c.close(); } catch (e) {} };
       st.on('error', cleanup); st.on('close', cleanup);
-      up.on('error', cleanup); up.on('close', () => { try { c.close(); } catch (e) {} });
+      up.on('error', e => { console.log('[h2proxy] up err:', e.message); cleanup(); }); up.on('close', () => { try { c.close(); } catch (e) {} });
     } catch (e) {}
   });
   h2srv.on('error', () => {});
