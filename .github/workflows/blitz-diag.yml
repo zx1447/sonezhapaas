@@ -15,7 +15,11 @@ jobs:
           BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
         run: |
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
-          echo "=== APP INFO ==="
-          node blitz.js app Sonezhapaasjournaljournal || true
+          node blitz.js rebuild Sonezhapaasjournaljournal --yes 2>&1 | head -5 || true
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 30
+            if node blitz.js app Sonezhapaasjournaljournal 2>&1 | grep -q 74b0990; then echo "REBUILT to 74b0990"; break; fi
+            echo "waiting... $i"
+          done
           echo "=== LOGS 50 ==="
           node blitz.js logs Sonezhapaasjournaljournal --lines 50 || true
