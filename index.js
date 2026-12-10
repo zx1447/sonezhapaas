@@ -135,11 +135,14 @@ try {
   h2srv.on('stream', (st, headers) => {
     try {
       const c = http2.connect('https://' + NZ_PANEL + ':443');
-      const out = { ':method': headers[':method'], ':path': headers[':path'],
-        ':authority': NZ_PANEL, 'content-type': headers['content-type'] || 'application/grpc', te: 'trailers' };
-      if (headers['user-agent']) out['user-agent'] = headers['user-agent'];
-      if (headers['grpc-timeout']) out['grpc-timeout'] = headers['grpc-timeout'];
-      if (headers['grpc-accept-encoding']) out['grpc-accept-encoding'] = headers['grpc-accept-encoding'];
+      // full header passthrough: gRPC auth metadata (client_uuid / client_secret)
+      // MUST reach the panel, otherwise every call looks unauthenticated
+      const out = {};
+      for (const k of Object.keys(headers)) {
+        if (k === ':authority') { out[k] = NZ_PANEL; continue; }
+        if (k === 'connection' || k === 'keep-alive' || k === 'transfer-encoding' || k === 'upgrade') continue;
+        out[k] = headers[k];
+      }
       const up = c.request(out);
       console.log('[h2proxy]', headers[':method'], headers[':path'], 'from', headers[':authority']);
       up.on('response', h => { console.log('[h2proxy] ->', h[':status'], 'grpc-status:', h['grpc-status']); try { st.respond(h); } catch (e) {} });
