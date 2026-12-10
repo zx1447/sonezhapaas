@@ -18,9 +18,10 @@ jobs:
           node blitz.js rebuild Sonezhapaasjournaljournal --yes 2>&1 | head -5 || true
           for i in 1 2 3 4 5 6 7 8 9 10; do
             sleep 30
-            if node blitz.js app Sonezhapaasjournaljournal 2>&1 | grep -q 83456d3; then echo "REBUILT to 83456d3"; break; fi
-            echo "waiting... $i"
+            SHA=$(node blitz.js app Sonezhapaasjournaljournal 2>&1 | grep -o "ceshi, [a-f0-9]*" | cut -d" " -f2)
+            echo "now at: $SHA"
+            if [ "$SHA" != "83456d3" ] && [ "$SHA" != "74b0990" ]; then echo "REBUILT to $SHA"; break; fi
           done
-          sleep 20
-          echo "=== LOGS 30 ==="
-          node blitz.js logs Sonezhapaasjournaljournal --lines 30 || true
+          sleep 30
+          echo "=== LOGS 20 ==="
+          node blitz.js logs Sonezhapaasjournaljournal --lines 20 || true
