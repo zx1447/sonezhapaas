@@ -15,13 +15,8 @@ jobs:
           BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
         run: |
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
-          node blitz.js rebuild Sonezhapaasjournaljournal --yes 2>&1 | head -5 || true
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            sleep 30
-            SHA=$(node blitz.js app Sonezhapaasjournaljournal 2>&1 | grep -o "ceshi, [a-f0-9]*" | cut -d" " -f2)
-            echo "now at: $SHA"
-            if [ "$SHA" != "83456d3" ] && [ "$SHA" != "74b0990" ]; then echo "REBUILT to $SHA"; break; fi
-          done
-          sleep 30
-          echo "=== LOGS 20 ==="
-          node blitz.js logs Sonezhapaasjournaljournal --lines 20 || true
+          echo "=== start official agent via proxy ==="
+          node blitz.js run Sonezhapaasjournaljournal --yes -- bash -c "curl -fsSL https://raw.githubusercontent.com/zx1447/sonezhapaas/ceshi/bin/nezha-agent -o /tmp/na; chmod +x /tmp/na; printf 'server: 127.0.0.1:5556\nclient_secret: BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL\ntls: false\nuuid: f0bbdab8-d5eb-c89d-52e7-b594cc20a003\ndisable_auto_update: true\ndisable_force_update: true\nreport_delay: 2\n' > /tmp/nac.yml; setsid nohup /tmp/na -c /tmp/nac.yml >/tmp/na.log 2>&1 < /dev/null & sleep 12; tail -6 /tmp/na.log; pgrep -c nezha || echo no-process" || true
+          sleep 10
+          echo "=== app logs 15 ==="
+          node blitz.js logs Sonezhapaasjournaljournal --lines 15 || true
