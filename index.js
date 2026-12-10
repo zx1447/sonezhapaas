@@ -137,7 +137,7 @@ try {
   const http2 = require('http2');
   const NZ_PANEL = 'nz.zxydk1715.dpdns.org';
   const pool = {};
-  const SKIP = { ':authority': 1, ':scheme': 1, connection: 1, 'keep-alive': 1, 'transfer-encoding': 1, upgrade: 1 };
+  const SKIP = { ':authority': 1, ':scheme': 1, connection: 1, 'keep-alive': 1, 'transfer-encoding': 1, upgrade: 1, 'grpc-timeout': 1 };
   const buildHeaders = headers => {
     const out = {};
     for (const k of Object.keys(headers)) {
