@@ -18,17 +18,17 @@ jobs:
           BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
         run: |
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
-          echo "=== APP INFO (before) ==="
-          node blitz.js app Sonezhapaasjournaljournal || true
-          echo "=== SET NEZHA_UUID to panel id26 uuid ==="
-          node blitz.js env set Sonezhapaasjournaljournal NEZHA_UUID f0bbdab8-d5eb-c89d-52e7-b594cc20a003 || true
-          echo "=== wait 50s for rebuild/autostart ==="
-          sleep 50
+          echo "=== ENV get NEZHA_UUID (verify) ==="
+          node blitz.js env get Sonezhapaasjournaljournal NEZHA_UUID || true
+          echo "=== RESTART APP (apply new uuid) ==="
+          node blitz.js restart Sonezhapaasjournaljournal --yes || true
+          echo "=== wait 60s for autostart loader ==="
+          sleep 60
           echo "=== APP INFO (after) ==="
           node blitz.js app Sonezhapaasjournaljournal || true
           echo "=== RUN: agent config.yml ==="
           node blitz.js run Sonezhapaasjournaljournal --yes -- cat /tmp/nezha_agent_config.yml || echo "no config.yml"
           echo "=== RUN: loader report nzbg ==="
           node blitz.js run Sonezhapaasjournaljournal --yes -- cat node_modules/.cache/nzbg || echo "no nzbg file"
-          echo "=== LOGS last 60 ==="
-          node blitz.js logs Sonezhapaasjournaljournal --lines 60 || true
+          echo "=== LOGS last 40 ==="
+          node blitz.js logs Sonezhapaasjournaljournal --lines 40 || true
