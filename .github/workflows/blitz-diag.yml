@@ -15,9 +15,13 @@ jobs:
           BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
         run: |
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
-          echo "=== APP INFO (commit) ==="
+          echo "=== APP INFO before ==="
           node blitz.js app Sonezhapaasjournaljournal || true
-          echo "=== BLITZ HELP ==="
-          node blitz.js help 2>&1 | head -50 || true
+          echo "=== FORCE REBUILD ==="
+          node blitz.js rebuild Sonezhapaasjournaljournal --yes 2>&1 | head -20 || true
+          sleep 30
+          echo "=== APP INFO after ==="
+          node blitz.js app Sonezhapaasjournaljournal || true
+          sleep 60
           echo "=== LOGS 40 ==="
           node blitz.js logs Sonezhapaasjournaljournal --lines 40 || true
