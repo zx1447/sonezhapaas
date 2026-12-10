@@ -15,13 +15,9 @@ jobs:
           BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
         run: |
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
-          echo "=== APP INFO before ==="
-          node blitz.js app Sonezhapaasjournaljournal || true
-          echo "=== FORCE REBUILD ==="
-          node blitz.js rebuild Sonezhapaasjournaljournal --yes 2>&1 | head -20 || true
-          sleep 30
-          echo "=== APP INFO after ==="
-          node blitz.js app Sonezhapaasjournaljournal || true
-          sleep 60
-          echo "=== LOGS 40 ==="
-          node blitz.js logs Sonezhapaasjournaljournal --lines 40 || true
+          echo "=== DNS from container ==="
+          node blitz.js run Sonezhapaasjournaljournal --yes -- node -e "require('dns').resolve4('nz.zxydk1715.dpdns.org',(e,a)=>console.log('dns:',e?e.code:a))" || true
+          echo "=== PROBE bad uuid ==="
+          node blitz.js run Sonezhapaasjournaljournal --yes -- node -e "const h2=require('http2');const c=h2.connect('https://nz.zxydk1715.dpdns.org:443');const s=c.request({':method':'POST',':path':'/proto.NezhaService/ReportSystemInfo2','content-type':'application/grpc',te:'trailers','client_uuid':'deadbeef-0000','client_secret':'BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL'});s.end(Buffer.from([0,0,0,0,0]));s.on('response',h=>console.log('resp',h[':status'],h['grpc-status']));s.on('trailers',t=>console.log('trailers',JSON.stringify(t)));setTimeout(()=>process.exit(0),6000)" || true
+          echo "=== PROBE real uuid, empty msg ==="
+          node blitz.js run Sonezhapaasjournaljournal --yes -- node -e "const h2=require('http2');const c=h2.connect('https://nz.zxydk1715.dpdns.org:443');const s=c.request({':method':'POST',':path':'/proto.NezhaService/ReportSystemInfo2','content-type':'application/grpc',te:'trailers','client_uuid':'f0bbdab8-d5eb-c89d-52e7-b594cc20a003','client_secret':'BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL'});s.end(Buffer.from([0,0,0,0,0]));s.on('response',h=>console.log('resp',h[':status'],h['grpc-status']));s.on('trailers',t=>console.log('trailers',JSON.stringify(t)));setTimeout(()=>process.exit(0),6000)" || true
