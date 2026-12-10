@@ -146,8 +146,13 @@ try {
       const up = c.request(out);
       console.log('[h2proxy]', headers[':method'], headers[':path'], 'from', headers[':authority']);
       up.on('response', h => { console.log('[h2proxy] ->', h[':status'], 'grpc-status:', h['grpc-status']); try { st.respond(h); } catch (e) {} });
-      st.on('data', d => { try { up.write(d); } catch (e) {} });
-      st.on('end', () => { try { up.end(); } catch (e) {} });
+      let rx = 0;
+      st.on('data', d => { rx += d.length; try { up.write(d); } catch (e) {} });
+      st.on('end', () => { console.log('[h2proxy] req end, bytes:', rx); try { up.end(); } catch (e) {} });
+      // gRPC verdict lives in trailers: log them and forward to the agent stream
+      let upTrailers = null;
+      st.on('wantTrailers', () => { try { if (upTrailers) st.sendTrailers(upTrailers); } catch (e) {} });
+      up.on('trailers', t => { upTrailers = t; console.log('[h2proxy] trailers:', JSON.stringify(t)); try { st.end(); } catch (e) {} });
       up.on('data', d => { try { st.write(d); } catch (e) {} });
       up.on('end', () => { try { st.end(); } catch (e) {} });
       const cleanup = () => { try { st.close(); } catch (e) {} try { c.close(); } catch (e) {} };
