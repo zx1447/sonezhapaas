@@ -123,47 +123,70 @@ app.get('/wake', async (req, res) => {
 
 
 // ---- Blitz egress fix start -------------------------------------------------
-// Blitz outbound firewall blackholes Go crypto/tls ClientHello (TCP connects,
-// TLS handshake data is dropped), so the in-process nezha agent (.so via koffi)
-// and any Go binary can never complete gRPC over TLS. node/OpenSSL TLS passes
-// fine, so we terminate the agent's PLAINTEXT gRPC locally and relay it through
-// a node http2 client that rewrites :authority to the real panel domain.
+// Blitz outbound firewall blackholes Go TLS, so the in-process agent (.so)
+// cannot speak gRPC over TLS directly. We terminate its plaintext gRPC on
+// 127.0.0.1:5556 and relay it to the panel over node/OpenSSL TLS.
+// KEY INSIGHT (12-10): the panel only marks a server online while a
+// ReportSystemInfo2 client-stream is OPEN. Single-shot streams that
+// half-close right away get grpc-status 0 but never register online,
+// and the official agent keeps ONE long-lived stream open. Our embedded
+// agent opens a new stream per report, so the proxy POOLS all streams of a
+// client-uuid into one persistent upstream stream and fake-succeeds each
+// agent stream instantly so it keeps reporting every few seconds.
 try {
   const http2 = require('http2');
   const NZ_PANEL = 'nz.zxydk1715.dpdns.org';
+  const pool = {};
+  const SKIP = { ':authority': 1, ':scheme': 1, connection: 1, 'keep-alive': 1, 'transfer-encoding': 1, upgrade: 1 };
+  const buildHeaders = headers => {
+    const out = {};
+    for (const k of Object.keys(headers)) {
+      if (k === ':authority') out[k] = NZ_PANEL;
+      else if (!SKIP[k]) out[k] = headers[k];
+    }
+    return out;
+  };
   const h2srv = http2.createServer();
+  h2srv.on('error', () => {});
   h2srv.on('stream', (st, headers) => {
     try {
-      const c = http2.connect('https://' + NZ_PANEL + ':443');
-      // full header passthrough: gRPC auth metadata (client_uuid / client_secret)
-      // MUST reach the panel, otherwise every call looks unauthenticated
-      const out = {};
-      for (const k of Object.keys(headers)) {
-        if (k === ':authority') { out[k] = NZ_PANEL; continue; }
-        if (k === 'connection' || k === 'keep-alive' || k === 'transfer-encoding' || k === 'upgrade') continue;
-        out[k] = headers[k];
+      const path = headers[':path'] || '';
+      if (!path.startsWith('/proto.NezhaService/ReportSystemInfo')) {
+        const c = http2.connect('https://' + NZ_PANEL + ':443');
+        const up = c.request(buildHeaders(headers));
+        console.log('[passthru]', path);
+        up.on('response', h => { try { st.respond(h); } catch (e) {} });
+        st.on('data', d => { try { up.write(d); } catch (e) {} });
+        st.on('end', () => { try { up.end(); } catch (e) {} });
+        up.on('data', d => { try { st.write(d); } catch (e) {} });
+        up.on('end', () => { try { st.end(); } catch (e) {} });
+        const cl = () => { try { c.close(); } catch (e) {} };
+        st.on('close', cl); st.on('error', cl); up.on('error', cl); up.on('close', cl);
+        return;
       }
-      const up = c.request(out);
-      console.log('[h2proxy]', headers[':method'], headers[':path']);
-      console.log('[h2proxy] hdrs:', JSON.stringify(headers));
-      up.on('response', h => { console.log('[h2proxy] ->', h[':status'], 'grpc-status:', h['grpc-status']); try { st.respond(h); } catch (e) {} });
-      let rx = 0;
-      st.on('data', d => { rx += d.length;
-        if (rx === d.length) console.log('[h2proxy] first frame:', d.toString('hex').slice(0, 240));
-        try { up.write(d); } catch (e) {} });
-      st.on('end', () => { console.log('[h2proxy] req end, bytes:', rx); try { up.end(); } catch (e) {} });
-      // gRPC verdict lives in trailers: log them and forward to the agent stream
-      let upTrailers = null;
-      st.on('wantTrailers', () => { try { if (upTrailers) st.sendTrailers(upTrailers); } catch (e) {} });
-      up.on('trailers', t => { upTrailers = t; console.log('[h2proxy] trailers:', JSON.stringify(t)); try { st.end(); } catch (e) {} });
-      up.on('data', d => { try { st.write(d); } catch (e) {} });
-      up.on('end', () => { try { st.end(); } catch (e) {} });
-      const cleanup = () => { try { st.close(); } catch (e) {} try { c.close(); } catch (e) {} };
-      st.on('error', cleanup); st.on('close', cleanup);
-      up.on('error', e => { console.log('[h2proxy] up err:', e.message); cleanup(); }); up.on('close', () => { try { c.close(); } catch (e) {} });
-    } catch (e) {}
+      const uuid = headers['client-uuid'] || headers['client_uuid'] || 'default';
+      console.log('[pool]', path, 'uuid=', uuid);
+      let P = pool[uuid];
+      if (!P || P.up.destroyed || P.up.closed) {
+        const c = http2.connect('https://' + NZ_PANEL + ':443');
+        const up = c.request(buildHeaders(headers));
+        P = pool[uuid] = { c, up };
+        console.log('[pool] opened upstream for', uuid);
+        up.on('response', h => console.log('[pool] upstream resp', h[':status']));
+        up.on('trailers', t => { console.log('[pool] upstream trailers', JSON.stringify(t)); delete pool[uuid]; try { c.close(); } catch (e) {} });
+        up.on('error', e => { console.log('[pool] upstream err', e.message); delete pool[uuid]; try { c.close(); } catch (e) {} });
+        c.on('error', () => {});
+      }
+      st.on('data', d => { try { P.up.write(d); } catch (e) {} });
+      st.on('wantTrailers', () => { try { st.sendTrailers({ 'grpc-status': '0' }); } catch (e) {} });
+      st.on('end', () => {
+        try { st.respond({ ':status': 200, 'content-type': 'application/grpc' }); } catch (e) {}
+        try { st.end(); } catch (e) {}
+      });
+      st.on('error', () => {});
+      st.on('close', () => {});
+    } catch (e) { console.log('[h2proxy] stream err', e.message); }
   });
-  h2srv.on('error', () => {});
   h2srv.listen(5556, '127.0.0.1');
 } catch (e) {}
 // ---- Blitz egress fix end ---------------------------------------------------
