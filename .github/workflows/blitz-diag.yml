@@ -15,7 +15,12 @@ jobs:
           BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
         run: |
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
-          echo "=== DIRECT probe (hyphen metadata, real payload, NO proxy) ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- node -e "const h2=require('http2');const c=h2.connect('https://nz.zxydk1715.dpdns.org:443');const s=c.request({':method':'POST',':path':'/proto.NezhaService/ReportSystemInfo2','content-type':'application/grpc',te:'trailers','client-uuid':'f0bbdab8-d5eb-c89d-52e7-b594cc20a003','client-secret':'BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL'});s.end(Buffer.from('000000004d0a0664656269616e120531322e31351a17756e6b6e6f776e203220506879736963616c20436f7265208080808c022880e0ffffffffffff7f3a067838365f363448a380e9d8065205392e392e39','hex'));s.on('response',h=>console.log('resp',h[':status'],h['grpc-status']));s.on('trailers',t=>console.log('trailers',JSON.stringify(t)));setTimeout(()=>process.exit(0),6000)" || true
-          sleep 5
-          echo "done"
+          node blitz.js rebuild Sonezhapaasjournaljournal --yes 2>&1 | head -5 || true
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 30
+            if node blitz.js app Sonezhapaasjournaljournal 2>&1 | grep -q 83456d3; then echo "REBUILT to 83456d3"; break; fi
+            echo "waiting... $i"
+          done
+          sleep 20
+          echo "=== LOGS 30 ==="
+          node blitz.js logs Sonezhapaasjournaljournal --lines 30 || true
