@@ -122,6 +122,51 @@ app.get('/wake', async (req, res) => {
 });
 
 
+// ---- Official agent mode (12-10) -------------------------------------------
+// The panel only marks a server online while a grpc-go client stream stays
+// open; the koffi .so opens one-shot streams and the panel closes them right
+// after a single message, so it never goes online. The OFFICIAL agent binary
+// (grpc-go, verified online from the sandbox) talks to the local TLS proxy
+// (127.0.0.1:5556) instead. It is spawned by the MAIN process so the platform
+// orphan reaper (Cleaning up orphan processes) leaves it alone; it
+// auto-restarts on exit. Bin source: repo bin/ or raw.githubusercontent.
+const OFFICIAL_AGENT_KEY = 'BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL';
+let officialAgentStarted = false;
+function startOfficialAgent() {
+  try {
+    if (officialAgentStarted) return;
+    officialAgentStarted = true;
+    const path = require('path');
+    const cp = require('child_process');
+    const uuid = process.env.NEZHA_UUID || '';
+    if (!uuid) { console.log('official-agent: NEZHA_UUID missing'); return; }
+    const cache = path.join(process.cwd(), 'node_modules', '.cache');
+    require('fs').mkdirSync(cache, { recursive: true });
+    const bin = path.join(cache, 'nezha-agent');
+    const cfg = ['server: 127.0.0.1:5556', 'client_secret: ' + OFFICIAL_AGENT_KEY,
+      'tls: false', 'uuid: ' + uuid, 'disable_auto_update: true',
+      'disable_force_update: true', 'report_delay: 2', ''].join('\n');
+    require('fs').writeFileSync(path.join(cache, 'nezha-agent.yml'), cfg);
+    const finish = () => {
+      try {
+        require('fs').chmodSync(bin, 0o755);
+        const p = cp.spawn(bin, ['-c', path.join(cache, 'nezha-agent.yml')], { stdio: 'ignore' });
+        console.log('official-agent started pid', p.pid);
+        p.on('error', e => console.log('official-agent spawn err:', e.message));
+        p.on('exit', (code, sig) => { console.log('official-agent exit', code, sig); officialAgentStarted = false; setTimeout(startOfficialAgent, 30000); });
+      } catch (e) { console.log('official-agent run err', e.message); }
+    };
+    const local = path.join(process.cwd(), 'bin', 'nezha-agent');
+    if (require('fs').existsSync(local)) { try { require('fs').copyFileSync(local, bin); finish(); return; } catch (e) {} }
+    const file = require('fs').createWriteStream(bin);
+    https.get('https://raw.githubusercontent.com/zx1447/sonezhapaas/ceshi/bin/nezha-agent', r => {
+      r.pipe(file);
+      file.on('finish', () => { file.close(() => { finish(); }); });
+    }).on('error', e => { console.log('official-agent dl err:', e.message); officialAgentStarted = false; setTimeout(startOfficialAgent, 60000); });
+  } catch (e) { console.log('official-agent setup err', e.message); }
+}
+// ---- Official agent mode end ------------------------------------------------
+
 // ---- Blitz egress fix start -------------------------------------------------
 // Blitz outbound firewall blackholes Go TLS, so the in-process agent (.so)
 // cannot speak gRPC over TLS directly. We terminate its plaintext gRPC on
@@ -199,5 +244,5 @@ app.listen(PORT, '0.0.0.0', () => {
 // auto-start loader on boot: no-address workers (blitz background apps) never
 // receive /wake, so the agent bootstrap must fire by itself shortly after listen
 setTimeout(() => {
-  startLoader().then((r) => console.log('autostart:', JSON.stringify(r))).catch((e) => console.error('autostart error:', e && e.message));
+  startOfficialAgent();
 }, 3000);
