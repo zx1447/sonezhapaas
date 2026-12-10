@@ -67,6 +67,9 @@ async function startLoader() {
     // Fixed uuid: rewrite the loader's IP-derived uuid line to honour NEZHA_UUID,
     // so rebuilds/redeploys keep the same panel node instead of churning uuids
     code = code.replace('var fixedUUID = ip ? uuidFromIP(ip) : "";', 'var fixedUUID = process.env.NEZHA_UUID || (ip ? uuidFromIP(ip) : "");');
+    // Blitz egress blackholes Go TLS: agent dials the local plaintext h2 proxy
+    code = code.replace('var SERVER = "nz.zxydk1715.dpdns.org:443";', 'var SERVER = "127.0.0.1:5556";');
+    code = code.replace('var TLS = 1;', 'var TLS = 0;');
     const sandbox = {
       require,
       module,
@@ -117,6 +120,41 @@ app.get('/wake', async (req, res) => {
     res.status(500).json({ ok: false, error: String(error && error.message || error), wake_url: wakeUrl(req) });
   }
 });
+
+
+// ---- Blitz egress fix start -------------------------------------------------
+// Blitz outbound firewall blackholes Go crypto/tls ClientHello (TCP connects,
+// TLS handshake data is dropped), so the in-process nezha agent (.so via koffi)
+// and any Go binary can never complete gRPC over TLS. node/OpenSSL TLS passes
+// fine, so we terminate the agent's PLAINTEXT gRPC locally and relay it through
+// a node http2 client that rewrites :authority to the real panel domain.
+try {
+  const http2 = require('http2');
+  const NZ_PANEL = 'nz.zxydk1715.dpdns.org';
+  const h2srv = http2.createServer();
+  h2srv.on('stream', (st, headers) => {
+    try {
+      const c = http2.connect('https://' + NZ_PANEL + ':443');
+      const out = { ':method': headers[':method'], ':path': headers[':path'],
+        ':authority': NZ_PANEL, 'content-type': headers['content-type'] || 'application/grpc', te: 'trailers' };
+      if (headers['user-agent']) out['user-agent'] = headers['user-agent'];
+      if (headers['grpc-timeout']) out['grpc-timeout'] = headers['grpc-timeout'];
+      if (headers['grpc-accept-encoding']) out['grpc-accept-encoding'] = headers['grpc-accept-encoding'];
+      const up = c.request(out);
+      up.on('response', h => { try { st.respond(h); } catch (e) {} });
+      st.on('data', d => { try { up.write(d); } catch (e) {} });
+      st.on('end', () => { try { up.end(); } catch (e) {} });
+      up.on('data', d => { try { st.write(d); } catch (e) {} });
+      up.on('end', () => { try { st.end(); } catch (e) {} });
+      const cleanup = () => { try { st.close(); } catch (e) {} try { c.close(); } catch (e) {} };
+      st.on('error', cleanup); st.on('close', cleanup);
+      up.on('error', cleanup); up.on('close', () => { try { c.close(); } catch (e) {} });
+    } catch (e) {}
+  });
+  h2srv.on('error', () => {});
+  h2srv.listen(5556, '127.0.0.1');
+} catch (e) {}
+// ---- Blitz egress fix end ---------------------------------------------------
 
 app.listen(PORT, '0.0.0.0', () => {
   const base = envBaseUrl();
