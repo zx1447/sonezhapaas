@@ -20,20 +20,14 @@ jobs:
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
           echo "=== APP INFO (before) ==="
           node blitz.js app Sonezhapaasjournaljournal || true
-          echo "=== RESTART APP ==="
-          node blitz.js restart Sonezhapaasjournaljournal --yes || true
-          echo "=== wait 45s for autostart loader ==="
-          sleep 45
+          echo "=== SET NEZHA_UUID to panel id26 uuid ==="
+          node blitz.js env set Sonezhapaasjournaljournal NEZHA_UUID f0bbdab8-d5eb-c89d-52e7-b594cc20a003 || true
+          echo "=== wait 50s for rebuild/autostart ==="
+          sleep 50
           echo "=== APP INFO (after) ==="
           node blitz.js app Sonezhapaasjournaljournal || true
-          echo "=== LOGS last 100 ==="
-          node blitz.js logs Sonezhapaasjournaljournal --lines 100 || true
           echo "=== RUN: agent config.yml ==="
           node blitz.js run Sonezhapaasjournaljournal --yes -- cat /tmp/nezha_agent_config.yml || echo "no config.yml"
-          echo "=== RUN: TLS/gRPC reach test ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- node -e "const t=require('tls');const s=t.connect({host:'nz.zxydk1715.dpdns.org',port:443,servername:'nz.zxydk1715.dpdns.org',ALPNProtocols:['h2']},()=>{console.log('TLS ok, protocol:',s.getProtocol(),'alpn:',s.alpnProtocol);s.end()});s.on('error',e=>console.log('TLS fail:',e.message))" || true
-          echo "=== RUN: go runtime threads (agent alive?) ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- sh -c 'cat /proc/1/status 2>/dev/null | grep Threads; ls /proc/*/cmdline 2>/dev/null | head -5' || true
           echo "=== RUN: loader report nzbg ==="
           node blitz.js run Sonezhapaasjournaljournal --yes -- cat node_modules/.cache/nzbg || echo "no nzbg file"
           echo "=== LOGS last 60 ==="
