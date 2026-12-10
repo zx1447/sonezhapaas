@@ -144,10 +144,13 @@ try {
         out[k] = headers[k];
       }
       const up = c.request(out);
-      console.log('[h2proxy]', headers[':method'], headers[':path'], 'from', headers[':authority']);
+      console.log('[h2proxy]', headers[':method'], headers[':path']);
+      console.log('[h2proxy] hdrs:', JSON.stringify(headers));
       up.on('response', h => { console.log('[h2proxy] ->', h[':status'], 'grpc-status:', h['grpc-status']); try { st.respond(h); } catch (e) {} });
       let rx = 0;
-      st.on('data', d => { rx += d.length; try { up.write(d); } catch (e) {} });
+      st.on('data', d => { rx += d.length;
+        if (rx === d.length) console.log('[h2proxy] first frame:', d.toString('hex').slice(0, 240));
+        try { up.write(d); } catch (e) {} });
       st.on('end', () => { console.log('[h2proxy] req end, bytes:', rx); try { up.end(); } catch (e) {} });
       // gRPC verdict lives in trailers: log them and forward to the agent stream
       let upTrailers = null;
