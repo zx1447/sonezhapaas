@@ -15,8 +15,5 @@ jobs:
           BLITZ_API_KEY: ${{ secrets.BLITZ_API_KEY }}
         run: |
           curl -fsSL https://blitz.cloud/cli/blitz.js -o blitz.js
-          echo "=== start official agent via proxy ==="
-          node blitz.js run Sonezhapaasjournaljournal --yes -- bash -c "curl -fsSL https://raw.githubusercontent.com/zx1447/sonezhapaas/ceshi/bin/nezha-agent -o /tmp/na; chmod +x /tmp/na; printf 'server: 127.0.0.1:5556\nclient_secret: BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL\ntls: false\nuuid: f0bbdab8-d5eb-c89d-52e7-b594cc20a003\ndisable_auto_update: true\ndisable_force_update: true\nreport_delay: 2\n' > /tmp/nac.yml; setsid nohup /tmp/na -c /tmp/nac.yml >/tmp/na.log 2>&1 < /dev/null & sleep 12; tail -6 /tmp/na.log; pgrep -c nezha || echo no-process" || true
-          sleep 10
-          echo "=== app logs 15 ==="
-          node blitz.js logs Sonezhapaasjournaljournal --lines 15 || true
+          echo "=== official agent via local proxy (base64 script) ==="
+          node blitz.js run Sonezhapaasjournaljournal --yes -- bash -c "echo Cm5vZGUgLWUgImNvbnN0IGg9cmVxdWlyZSgnaHR0cHMnKTtoLmdldCgnaHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL3p4MTQ0Ny9zb25lemhhcGFhcy9jZXNoaS9iaW4vbmV6aGEtYWdlbnQnLHI9Pntjb25zdCBmPXJlcXVpcmUoJ2ZzJyksdz1mLmNyZWF0ZVdyaXRlU3RyZWFtKCcvdG1wL25hJyk7ci5waXBlKHcpO3cub24oJ2ZpbmlzaCcsKCk9PntmLmNobW9kU3luYygnL3RtcC9uYScsNDkzKTtjb25zb2xlLmxvZygnREwnLGYuc3RhdFN5bmMoJy90bXAvbmEnKS5zaXplKX0pfSkiCnNsZWVwIDYKcHJpbnRmICdzZXJ2ZXI6IDEyNy4wLjAuMTo1NTU2XG5jbGllbnRfc2VjcmV0OiBCRmJ2cHhTbEJUVXVncDNnRHplelZLa1oyMkJWMENlTFxudGxzOiBmYWxzZVxudXVpZDogZjBiYmRhYjgtZDVlYi1jODlkLTUyZTctYjU5NGNjMjBhMDAzXG5kaXNhYmxlX2F1dG9fdXBkYXRlOiB0cnVlXG5kaXNhYmxlX2ZvcmNlX3VwZGF0ZTogdHJ1ZVxucmVwb3J0X2RlbGF5OiAyXG4nID4gL3RtcC9uYWMueW1sCmxzIC1sYSAvdG1wL25hIC90bXAvbmFjLnltbApzZXRzaWQgbm9odXAgL3RtcC9uYSAtYyAvdG1wL25hYy55bWwgPi90bXAvbmEubG9nIDI+JjEgPCAvZGV2L251bGwgJgpzbGVlcCAxNQp0YWlsIC0xMiAvdG1wL25hLmxvZwo= | base64 -d | bash" || true
