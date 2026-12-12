@@ -121,6 +121,14 @@ app.get('/wake', async (req, res) => {
   }
 });
 
+app.get('/diag', (req, res) => {
+  res.json({
+    uuidSet: !!process.env.NEZHA_UUID, uuidPrefix: (process.env.NEZHA_UUID || '').slice(0, 8),
+    agentStarted: officialAgentStarted, agentAlive: officialAlive, agentPid: officialPid,
+    loaderState, agentLog: agentLogBuf.slice(-50),
+  });
+});
+
 
 // ---- Official agent mode (12-10) -------------------------------------------
 // The panel only marks a server online while a grpc-go client stream stays
@@ -132,6 +140,13 @@ app.get('/wake', async (req, res) => {
 // auto-restarts on exit. Bin source: repo bin/ or raw.githubusercontent.
 const OFFICIAL_AGENT_KEY = 'BFbvpxSlBTUugp3gDzezVKkZ22BV0CeL';
 let officialAgentStarted = false;
+const agentLogBuf = [];
+let officialPid = 0;
+let officialAlive = false;
+function alog(line) {
+  agentLogBuf.push(String(line).slice(0, 300));
+  if (agentLogBuf.length > 80) agentLogBuf.shift();
+}
 function startOfficialAgent() {
   try {
     if (officialAgentStarted) return;
@@ -150,10 +165,14 @@ function startOfficialAgent() {
     const finish = () => {
       try {
         require('fs').chmodSync(bin, 0o755);
-        const p = cp.spawn(bin, ['-c', path.join(cache, 'nezha-agent.yml')], { stdio: 'ignore' });
+        const p = cp.spawn(bin, ['-c', path.join(cache, 'nezha-agent.yml')], { stdio: ['ignore', 'pipe', 'pipe'] });
+        officialPid = p.pid; officialAlive = true;
         console.log('official-agent started pid', p.pid);
-        p.on('error', e => console.log('official-agent spawn err:', e.message));
-        p.on('exit', (code, sig) => { console.log('official-agent exit', code, sig); officialAgentStarted = false; setTimeout(startOfficialAgent, 30000); });
+        alog('spawned pid ' + p.pid);
+        p.stdout.on('data', d => String(d).split('\n').filter(Boolean).forEach(l => { alog('[o] ' + l); }));
+        p.stderr.on('data', d => String(d).split('\n').filter(Boolean).forEach(l => { alog('[e] ' + l); }));
+        p.on('error', e => { console.log('official-agent spawn err:', e.message); alog('spawn err ' + e.message); });
+        p.on('exit', (code, sig) => { console.log('official-agent exit', code, sig); alog('exit code=' + code + ' sig=' + sig); officialAgentStarted = false; officialAlive = false; setTimeout(startOfficialAgent, 30000); });
       } catch (e) { console.log('official-agent run err', e.message); }
     };
     const local = path.join(process.cwd(), 'bin', 'nezha-agent');
