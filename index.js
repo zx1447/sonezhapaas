@@ -186,6 +186,10 @@ function startOfficialAgent() {
 }
 // ---- Official agent mode end ------------------------------------------------
 
+// capture main-process logs (h2proxy pool/passthru etc.) into the diag buffer
+const _origLog = console.log.bind(console);
+console.log = (...args) => { const s = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '); alog('[m] ' + s); _origLog(s); };
+
 // ---- Blitz egress fix start -------------------------------------------------
 // Blitz outbound firewall blackholes Go TLS, so the in-process agent (.so)
 // cannot speak gRPC over TLS directly. We terminate its plaintext gRPC on
@@ -251,7 +255,7 @@ try {
       st.on('close', () => {});
     } catch (e) { console.log('[h2proxy] stream err', e.message); }
   });
-  h2srv.listen(5556, '127.0.0.1');
+  h2srv.listen(5556, '127.0.0.1', () => { console.log('h2proxy listening 127.0.0.1:5556'); });
 } catch (e) {}
 // ---- Blitz egress fix end ---------------------------------------------------
 
