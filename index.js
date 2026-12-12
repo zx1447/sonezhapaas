@@ -158,9 +158,15 @@ function startOfficialAgent() {
     const cache = path.join(process.cwd(), 'node_modules', '.cache');
     require('fs').mkdirSync(cache, { recursive: true });
     const bin = path.join(cache, 'nezha-agent');
-    const cfg = ['server: 127.0.0.1:5556', 'client_secret: ' + OFFICIAL_AGENT_KEY,
-      'tls: false', 'uuid: ' + uuid, 'disable_auto_update: true',
-      'disable_force_update: true', 'report_delay: 2', ''].join('\n');
+    const direct = process.env.AGENT_DIRECT === '1';
+    const cfg = direct
+      ? ['server: ' + (process.env.NZ_PANEL || 'nz.zxydk1715.dpdns.org:443'), 'client_secret: ' + OFFICIAL_AGENT_KEY,
+        'tls: true', 'uuid: ' + uuid, 'disable_auto_update: true',
+        'disable_force_update: true', 'report_delay: 2', ''].join('\n')
+      : ['server: 127.0.0.1:5556', 'client_secret: ' + OFFICIAL_AGENT_KEY,
+        'tls: false', 'uuid: ' + uuid, 'disable_auto_update: true',
+        'disable_force_update: true', 'report_delay: 2', ''].join('\n');
+    console.log('official-agent mode:', direct ? 'DIRECT tls' : 'local-h2-proxy');
     require('fs').writeFileSync(path.join(cache, 'nezha-agent.yml'), cfg);
     const finish = () => {
       try {
