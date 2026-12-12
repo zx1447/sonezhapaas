@@ -1,1 +1,8 @@
-{"dependencies":{"express":"^4.19.2","koffi":"2.16.4"},"engines":{"node":">=18"},"main":"index.js","name":"sonezhapaas-ceshi","private":true,"scripts":{"start":"node index.js"},"version":"1.0.0"}
+{
+  "name": "sonezhapaas-stackblaze",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=18" }
+}

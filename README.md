@@ -1,41 +1,8 @@
-# InkWell - Personal Journaling Platform
+# sonezhapaas — StackBlaze 专属分支
 
-A lightweight, private diary and journaling web application with
-session-based authentication, mood tracking, tagging, calendar view,
-bookmarks, activity logging, themes, import/export, and full CRUD
-operations for daily journal entries.
+哪吒 v2.5.1 官方二进制 agent（`bin/nezha-agent`，Go TLS 直连面板，StackBlaze 出站不拦）。
 
-## Quick start (Docker)
-
-```bash
-docker build -t inkwell .
-docker run -d -p 3000:3000 -e PANEL_PASSWORD=admin inkwell
-```
-
-Or with Docker Compose:
-
-```bash
-docker compose up -d
-```
-
-Then open http://localhost:3000
-
-## Quick start (Node.js)
-
-```bash
-npm install
-npm start
-```
-
-## Environment variables
-
-| Variable | Description | Default |
-| --- | --- | --- |
-| `SERVER_PORT` | Pterodactyl assigned port (highest priority) | - |
-| `PORT` | Web panel listening port | `3000` |
-| `PANEL_PASSWORD` | Access password for the web panel | `admin` |
-| `DATA_DIR` | Directory for data storage | app directory |
-
-## License
-
-MIT
+- Web（PORT 3000）：`/` 状态页、`/healthz`、`/diag` 诊断、`/wake?key=ceshi` 保活唤醒
+- Agent 配置来自环境变量：`NEZHA_UUID`（必填）、`NZ_SERVER`、`AGENT_SECRET`、`WAKE_KEY`
+- agent 退出 30 秒自动重启，另有 5 分钟兜底保活
+- 无 loader、无 koffi、无 npm 依赖、无本地代理
