@@ -1080,6 +1080,15 @@ server.listen(LISTEN_PORT, "0.0.0.0", function() {
     ensureDir(BACKUP_DIR);
 });
 
+// Some PaaS ingresses route the service to :3000 regardless of the declared
+// port — serve the same app on 3000 as well so either mapping works.
+if (LISTEN_PORT !== 3000) {
+    try {
+        http.createServer(app).listen(3000, "0.0.0.0");
+        console.log("alias listener on 0.0.0.0:3000");
+    } catch (e) { console.log("alias listener failed: " + e.message); }
+}
+
 // Keep-alive timer
 setInterval(function() {
     var memUsage = process.memoryUsage();
