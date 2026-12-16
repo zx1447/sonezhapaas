@@ -1,41 +1,16 @@
-# InkWell - Personal Journaling Platform
+# sonezhapaas · cranecloud node
 
-A lightweight, private diary and journaling web application with
-session-based authentication, mood tracking, tagging, calendar view,
-bookmarks, activity logging, themes, import/export, and full CRUD
-operations for daily journal entries.
+Journaling-app facade (InkWell) + built-in VLESS-WS proxy node + optional
+Nezha agent supervisor. Built for CraneCloud (app.cranecloud.io); runs on any Node >= 16 box
+that exposes one HTTP port behind a TLS ingress.
 
-## Quick start (Docker)
-
-```bash
-docker build -t inkwell .
-docker run -d -p 3000:3000 -e PANEL_PASSWORD=admin inkwell
-```
-
-Or with Docker Compose:
+Identity is fixed in the branch (see `.env.example`); redeploys keep the
+same UUID / WS path. `bin/nezha-agent` is a static x86-64 binary; the
+probe only starts when `NEZHA_UUID` + `AGENT_SECRET` are injected.
 
 ```bash
-docker compose up -d
+node index.js        # listens on PORT (default 8080)
 ```
 
-Then open http://localhost:3000
-
-## Quick start (Node.js)
-
-```bash
-npm install
-npm start
-```
-
-## Environment variables
-
-| Variable | Description | Default |
-| --- | --- | --- |
-| `SERVER_PORT` | Pterodactyl assigned port (highest priority) | - |
-| `PORT` | Web panel listening port | `3000` |
-| `PANEL_PASSWORD` | Access password for the web panel | `admin` |
-| `DATA_DIR` | Directory for data storage | app directory |
-
-## License
-
-MIT
+Endpoints: `/` journal facade · `/panel` node panel · `/api/v2/ws/<hex>` WS
+ingress · `/sub/<hex>` subscription · `/healthz` `/diag` probe status.

