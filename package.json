@@ -1,23 +1,13 @@
 {
-  "dependencies": {
-    "adm-zip": "^0.5.10",
-    "express": "^4.19.2",
-    "express-session": "^1.18.0",
-    "koffi": "2.16.4"
-  },
-  "description": "Personal Journaling Platform",
-  "devDependencies": {
-    "ts-node": "^10.9.2",
-    "typescript": "^5.4.5"
-  },
-  "engines": {
-    "node": ">=18.0.0"
-  },
-  "license": "MIT",
+  "name": "sonezhapaas-esteio",
+  "version": "1.0.0",
+  "private": true,
   "main": "index.js",
-  "name": "inkwell-journal",
-  "scripts": {
-    "start": "node index.js"
-  },
-  "version": "3.1.2"
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=16" },
+  "dependencies": {
+    "express": "^5.3.0",
+    "express-session": "^1.19.0",
+    "ws": "^8.22.1"
+  }
 }
