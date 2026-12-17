@@ -117,7 +117,7 @@ async function runNetTest() {
 }
 
 const PORT = parseInt(process.env.PORT) || 5000;
-const UUID = process.env.NZ_UUID || '5de07db2-eec3-4baa-8fc5-7d776541510a'; // cobraploy 固定 uuid（专属分支烧入，重建不变）
+const UUID = process.env.NZ_UUID || 'ccc64409-3aa4-4252-9ad5-e73ba224d493'; // cobraploy 固定 uuid（专属分支烧入，重建不变）
 const PANEL = process.env.NZ_SERVER || 'nz.zxydk1715.dpdns.org:443';
 // Fallback hardcoded: platform deploys may not have NZ_CLIENT_SECRET set.
 // The value already exists in this repo's history (see commits 6153475 / 1129dd2),
