@@ -9,6 +9,6 @@
     "express": "^4.19.2"
   },
   "engines": {
-    "node": "20.x"
+    "node": "26.x"
   }
 }
