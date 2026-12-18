@@ -22,7 +22,7 @@ let netTest = { dns: 'pending', tcp: 'pending', https: 'pending', grpc: 'pending
 // reaches the platform router; (2) a recycled container kills this loop too — it can
 // only STAY warm, not self-wake. The external keepalive ring stays as the alarm clock.
 const SELF_URL = process.env.SELF_URL || 'https://sonezhapaas-16c6379f678e.trytofu.app/selfping';
-const SELF_INTERVAL = parseInt(process.env.SELF_PING_INTERVAL) || 50; // seconds
+const SELF_INTERVAL = parseInt(process.env.SELF_PING_INTERVAL) || 30; // seconds; measured idle timeout is <90s (2026-12-18), stay well under it
 const selfPing = { url: SELF_URL, interval: SELF_INTERVAL, ok: 0, fail: 0, verifyFail: 0,
   last: '', lastStatus: '', lastMs: 0, inFlight: false, startedAt: new Date().toISOString() };
 // DNS fix for grpc-go: the pure-Go resolver walks resolv.conf search list (ndots:5) SEQUENTIALLY,
