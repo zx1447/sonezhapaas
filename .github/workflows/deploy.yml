@@ -1,0 +1,56 @@
+name: Deploy to Rivet Cluster
+
+on:
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: "Rivet cluster name (dashboard shows it)"
+        required: false
+        default: ""
+      org:
+        description: "Rivet org slug (optional if cluster token carries it)"
+        required: false
+        default: ""
+      region:
+        description: "Region (only when cluster has multiple regions)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Deploy to Rivet
+        env:
+          RIVET_CLOUD_TOKEN: ${{ secrets.RIVET_TOKEN }}
+          RIVET_TOKEN: ${{ secrets.RIVET_TOKEN }}
+          NZ_CLIENT_SECRET: ${{ secrets.NZ_CLIENT_SECRET }}
+          NZ_UUID: ${{ vars.NZ_UUID }}
+          CLUSTER: ${{ vars.RIVET_CLUSTER }}
+          ORG: ${{ vars.RIVET_ORG }}
+          REGION: ${{ vars.RIVET_REGION }}
+          IN_CLUSTER: ${{ inputs.cluster }}
+          IN_ORG: ${{ inputs.org }}
+          IN_REGION: ${{ inputs.region }}
+        run: |
+          set -e
+          C="${IN_CLUSTER:-$CLUSTER}"
+          O="${IN_ORG:-$ORG}"
+          R="${IN_REGION:-$REGION}"
+          if [ -z "$C" ]; then
+            echo "RIVET_CLUSTER 未设置：请在仓库 Variables 里填集群名，或 dispatch 时传 cluster 输入"
+            exit 1
+          fi
+          npx @rivetkit/cli@3.1.1 deploy --yes --token "$RIVET_TOKEN" --cluster "$C" \
+            --env "NZ_SERVER=nz.zxydk1715.dpdns.org:443" \
+            --env "NZ_TLS=true" \
+            --env "NZ_CLIENT_SECRET=$NZ_CLIENT_SECRET" \
+            --env "NZ_UUID=$NZ_UUID"
