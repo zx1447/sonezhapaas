@@ -332,9 +332,12 @@ function sysInfo() {
 
 // Spawn binary agent, capture its output into ring buffer
 let currentProc = null;
+// Uploaded zips can lose the exec bit and /var/task may deny exec for them (EACCES, seen
+// 2026-12-18 after an agent-API upload). /tmp stays writable+exec-permitted — copy there.
+let agentBin = binPath;
 function startAgent() {
-  console.log('[nezha] starting binary agent... (mode=' + AGENT_MODE + ', server=' + (AGENT_SERVER || PANEL) + ')');
-  const proc = spawn(binPath, ['-c', configPath], {
+  console.log('[nezha] starting binary agent... (mode=' + AGENT_MODE + ', server=' + (AGENT_SERVER || PANEL) + ', bin=' + agentBin + ')');
+  const proc = spawn(agentBin, ['-c', configPath], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: agentEnv(),
   });
@@ -342,7 +345,23 @@ function startAgent() {
   let outBuf = '', errBuf = '';
   proc.stdout.on('data', d => { outBuf += d; let i; while ((i = outBuf.indexOf('\n')) >= 0) { pushLog(outBuf.slice(0, i)); outBuf = outBuf.slice(i + 1); } });
   proc.stderr.on('data', d => { errBuf += d; let i; while ((i = errBuf.indexOf('\n')) >= 0) { pushLog('E! ' + errBuf.slice(0, i)); errBuf = errBuf.slice(i + 1); } });
-  proc.on('error', (err) => { console.log('[nezha] spawn error: ' + err.message); pushLog('spawn error: ' + err.message); });
+  proc.on('error', (err) => {
+    console.log('[nezha] spawn error: ' + err.message);
+    pushLog('spawn error: ' + err.message);
+    if (err.code === 'EACCES' && agentBin === binPath) {
+      try {
+        fs.copyFileSync(binPath, '/tmp/nezha-agent');
+        fs.chmodSync('/tmp/nezha-agent', 0o755);
+        agentBin = '/tmp/nezha-agent';
+        console.log('[nezha] exec denied in app dir -> retrying from /tmp/nezha-agent');
+        pushLog('fallback: exec from /tmp/nezha-agent');
+        setTimeout(startAgent, 1000);
+      } catch (e2) {
+        console.log('[nezha] /tmp fallback failed: ' + (e2.code || e2.message));
+        pushLog('/tmp fallback failed: ' + (e2.code || e2.message));
+      }
+    }
+  });
   proc.on('exit', (code, signal) => {
     agentRestarts++;
     lastExit = 'code=' + code + ' signal=' + signal + ' @ ' + new Date().toISOString();
