@@ -16,6 +16,15 @@ function pushLog(line) {
   if (agentLog.length > 500) agentLog.shift();
 }
 let netTest = { dns: 'pending', tcp: 'pending', https: 'pending', grpc: 'pending', egress: 'pending', ip: '', at: '', err: '' };
+// ---- self-ping keep-warm: tofu is request-driven and scales to zero between requests.
+// Pinging our own PUBLIC URL goes out through the platform edge and counts as traffic,
+// keeping the container warm. Limits: (1) must be the public URL — localhost never
+// reaches the platform router; (2) a recycled container kills this loop too — it can
+// only STAY warm, not self-wake. The external keepalive ring stays as the alarm clock.
+const SELF_URL = process.env.SELF_URL || 'https://sonezhapaas-16c6379f678e.trytofu.app/selfping';
+const SELF_INTERVAL = parseInt(process.env.SELF_PING_INTERVAL) || 50; // seconds
+const selfPing = { url: SELF_URL, interval: SELF_INTERVAL, ok: 0, fail: 0, verifyFail: 0,
+  last: '', lastStatus: '', lastMs: 0, inFlight: false, startedAt: new Date().toISOString() };
 // DNS fix for grpc-go: the pure-Go resolver walks resolv.conf search list (ndots:5) SEQUENTIALLY,
 // while node/musl races them in parallel. On a cluster CoreDNS that answers slowly for the
 // non-existent search-suffixed names, grpc dial dies with "lookup ...: operation was canceled"
@@ -194,6 +203,7 @@ a { color:#818cf8; text-decoration:none; }
   <div class="row"><span class="label">CA bundle</span><span class="val">${caOk ? 'loaded' : 'MISSING'}</span></div>
   <div class="row"><span class="label">Egress IP</span><span class="val">${netTest.egress}</span></div>
   <div class="row"><span class="label">Cmd Exec</span><span class="val">${DISABLE_CMD ? 'disabled' : '✓ enabled'}</span></div>
+  <div class="row"><span class="label">Self Ping</span><span class="val">${selfPing.ok}/${selfPing.ok + selfPing.fail} · ${selfPing.lastStatus || '—'} ${selfPing.lastMs || '—'}ms</span></div>
   ${netTest.err ? `<div class="row"><span class="label">Err</span><span class="val">${netTest.err}</span></div>` : ''}
   <div style="margin-top:18px;font-size:12px;color:#94a3b8;">Agent output (last lines)</div>
   <pre style="margin-top:6px;background:rgba(0,0,0,.35);border-radius:10px;padding:12px;font-size:11px;line-height:1.5;max-height:200px;overflow:auto;color:#a5b4fc;">${agentLog.slice(-15).join('\n') || '(no output yet)'}</pre>
@@ -205,7 +215,7 @@ a { color:#818cf8; text-decoration:none; }
     res.end(html);
   } else if (req.url === '/health' || req.url === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: alive, uuid: UUID, panel: PANEL, agentServer: AGENT_SERVER || PANEL, agentMode: AGENT_MODE, dnsFix, uptime, agentRestarts, pid: currentProc ? currentProc.pid : null, proxyEnv: proxyInfo(), sys: sysInfo(), netTest, agentLog }));
+    res.end(JSON.stringify({ ok: alive, uuid: UUID, panel: PANEL, agentServer: AGENT_SERVER || PANEL, agentMode: AGENT_MODE, dnsFix, uptime, agentRestarts, pid: currentProc ? currentProc.pid : null, proxyEnv: proxyInfo(), sys: sysInfo(), netTest, agentLog, selfPing }));
   } else {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('nezha-agent OK uuid=' + UUID + ' panel=' + PANEL + '\n');
@@ -494,3 +504,33 @@ setInterval(() => {
   const alive = currentProc && !currentProc.killed && currentProc.exitCode === null && currentProc.signalCode === null;
   console.log('[alive] ' + new Date().toISOString() + ' binary alive=' + alive + ' pid=' + (currentProc ? currentProc.pid : 'null') + ' restarts=' + agentRestarts);
 }, 60000);
+
+// ---- self-ping keep-warm loop (see comment near selfPing decl) ----
+async function selfPingOnce() {
+  if (selfPing.inFlight) return;
+  selfPing.inFlight = true;
+  const t0 = Date.now();
+  try {
+    const r = await fetch(SELF_URL, { signal: AbortSignal.timeout(20000), headers: { 'User-Agent': 'tofu-selfping/1.0' } });
+    const body = await r.text().catch(() => '');
+    if (r.status === 200 && body.indexOf(UUID) >= 0) {
+      selfPing.ok++;
+      selfPing.lastStatus = 'HTTP 200 verified';
+      if (selfPing.ok % 20 === 1) console.log('[selfping] ok #' + selfPing.ok + ' ' + selfPing.lastMs + 'ms (keep-warm active)');
+    } else {
+      selfPing.verifyFail++;
+      selfPing.lastStatus = 'HTTP ' + r.status + ' body-mismatch';
+      console.log('[selfping] UNEXPECTED response: status=' + r.status + ' body head: ' + body.slice(0, 80));
+    }
+  } catch (e) {
+    selfPing.fail++;
+    selfPing.lastStatus = 'ERR ' + ((e && e.message) || String(e)).slice(0, 60);
+    console.log('[selfping] failed: ' + selfPing.lastStatus);
+  }
+  selfPing.lastMs = Date.now() - t0;
+  selfPing.last = new Date().toISOString();
+  selfPing.inFlight = false;
+}
+setInterval(selfPingOnce, SELF_INTERVAL * 1000);
+setTimeout(selfPingOnce, 8000); // first ping shortly after boot — start the warm window early
+console.log('[selfping] keep-warm loop armed: ' + SELF_URL + ' every ' + SELF_INTERVAL + 's');
